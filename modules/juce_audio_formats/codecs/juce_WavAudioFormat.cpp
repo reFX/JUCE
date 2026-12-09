@@ -260,6 +260,8 @@ namespace WavFileHelpers
     constexpr inline int chunkName (const char* name) noexcept         { return (int) ByteOrder::littleEndianInt (name); }
     constexpr inline size_t roundUpSize (size_t sz) noexcept           { return (sz + 3) & ~3u; }
 
+    constexpr uint32 maxMetadataChunkSize = 16 * 1024 * 1024;
+
     #if JUCE_MSVC
      #pragma pack (push, 1)
     #endif
@@ -1294,12 +1296,12 @@ public:
                 {
                     // read the format chunk
                     auto format = (unsigned short) input->readShort();
-                    numChannels = (unsigned int) input->readShort();
+                    numChannels = (uint16) input->readShort();
                     const auto intSampleRate = (uint32_t) input->readInt();
                     sampleRate = intSampleRate;
                     auto bytesPerSec = (uint32_t) input->readInt();
                     input->skipNextBytes (2);
-                    bitsPerSample = (unsigned int) (int) input->readShort();
+                    bitsPerSample = (uint16) input->readShort();
 
                     if (bitsPerSample > 64 && intSampleRate > 0)
                     {
@@ -1375,156 +1377,168 @@ public:
                     dataChunkStart = input->getPosition();
                     lengthInSamples = (bytesPerFrame > 0) ? (dataLength / bytesPerFrame) : 0;
                 }
-                else if (chunkType == chunkName ("bext"))
+                else if (length <= maxMetadataChunkSize)
                 {
-                    bwavChunkStart = input->getPosition();
-                    bwavSize = length;
-
-                    HeapBlock<BWAVChunk> bwav;
-                    bwav.calloc (jmax ((size_t) length + 1, sizeof (BWAVChunk)), 1);
-
-                    if (bwav.getData() == nullptr)
-                        break;
-
-                    input->read (bwav, (int) length);
-                    bwav->copyTo (dict, (int) length);
-                }
-                else if (chunkType == chunkName ("smpl"))
-                {
-                    HeapBlock<SMPLChunk> smpl;
-                    smpl.calloc (jmax ((size_t) length + 1, sizeof (SMPLChunk)), 1);
-
-                    if (smpl.getData() == nullptr)
-                        break;
-
-                    input->read (smpl, (int) length);
-                    smpl->copyTo (dict, (int) length);
-                }
-                else if (chunkType == chunkName ("inst") || chunkType == chunkName ("INST")) // need to check which...
-                {
-                    HeapBlock<InstChunk> inst;
-                    inst.calloc (jmax ((size_t) length + 1, sizeof (InstChunk)), 1);
-
-                    if (inst.getData() == nullptr)
-                        break;
-
-                    input->read (inst, (int) length);
-                    inst->copyTo (dict);
-                }
-                else if (chunkType == chunkName ("cue "))
-                {
-                    HeapBlock<CueChunk> cue;
-                    cue.calloc (jmax ((size_t) length + 1, sizeof (CueChunk)), 1);
-
-                    if (cue.getData() == nullptr)
-                        break;
-
-                    input->read (cue, (int) length);
-                    cue->copyTo (dict, (int) length);
-                }
-                else if (chunkType == chunkName ("axml"))
-                {
-                    MemoryBlock axml;
-                    input->readIntoMemoryBlock (axml, (ssize_t) length);
-                    AXMLChunk::addToMetadata (dict, axml.toString());
-                }
-                else if (chunkType == chunkName ("iXML"))
-                {
-                    MemoryBlock ixml;
-                    input->readIntoMemoryBlock (ixml, (ssize_t) length);
-                    IXMLChunk::addToMetadata (dict, ixml.toString());
-                }
-                else if (chunkType == chunkName ("LIST"))
-                {
-                    auto subChunkType = input->readInt();
-
-                    if (subChunkType == chunkName ("info") || subChunkType == chunkName ("INFO"))
+                    if (chunkType == chunkName ("bext"))
                     {
-                        ListInfoChunk::addToMetadata (dict, *input, chunkEnd);
+                        bwavChunkStart = input->getPosition();
+                        bwavSize = length;
+
+                        HeapBlock<BWAVChunk> bwav;
+                        bwav.calloc (jmax ((size_t) length + 1, sizeof (BWAVChunk)), 1);
+
+                        if (bwav.getData() == nullptr)
+                            break;
+
+                        input->read (bwav, (int) length);
+                        bwav->copyTo (dict, (int) length);
                     }
-                    else if (subChunkType == chunkName ("adtl"))
+                    else if (chunkType == chunkName ("smpl"))
                     {
-                        while (input->getPosition() < chunkEnd)
+                        HeapBlock<SMPLChunk> smpl;
+                        smpl.calloc (jmax ((size_t) length + 1, sizeof (SMPLChunk)), 1);
+
+                        if (smpl.getData() == nullptr)
+                            break;
+
+                        input->read (smpl, (int) length);
+                        smpl->copyTo (dict, (int) length);
+                    }
+                    else if (chunkType == chunkName ("inst") || chunkType == chunkName ("INST")) // need to check which...
+                    {
+                        HeapBlock<InstChunk> inst;
+                        inst.calloc (jmax ((size_t) length + 1, sizeof (InstChunk)), 1);
+
+                        if (inst.getData() == nullptr)
+                            break;
+
+                        input->read (inst, (int) length);
+                        inst->copyTo (dict);
+                    }
+                    else if (chunkType == chunkName ("cue "))
+                    {
+                        HeapBlock<CueChunk> cue;
+                        cue.calloc (jmax ((size_t) length + 1, sizeof (CueChunk)), 1);
+
+                        if (cue.getData() == nullptr)
+                            break;
+
+                        input->read (cue, (int) length);
+                        cue->copyTo (dict, (int) length);
+                    }
+                    else if (chunkType == chunkName ("axml"))
+                    {
+                        MemoryBlock axml;
+                        input->readIntoMemoryBlock (axml, (ssize_t) length);
+                        AXMLChunk::addToMetadata (dict, axml.toString());
+                    }
+                    else if (chunkType == chunkName ("iXML"))
+                    {
+                        MemoryBlock ixml;
+                        input->readIntoMemoryBlock (ixml, (ssize_t) length);
+                        IXMLChunk::addToMetadata (dict, ixml.toString());
+                    }
+                    else if (chunkType == chunkName ("LIST"))
+                    {
+                        auto subChunkType = input->readInt();
+
+                        if (subChunkType == chunkName ("info") || subChunkType == chunkName ("INFO"))
                         {
-                            auto adtlChunkType = input->readInt();
-                            auto adtlLength = (uint32) input->readInt();
-                            auto adtlChunkEnd = input->getPosition() + (adtlLength + (adtlLength & 1));
+                            ListInfoChunk::addToMetadata (dict, *input, chunkEnd);
+                        }
+                        else if (subChunkType == chunkName ("adtl"))
+                        {
+                            constexpr uint32 labelHeaderSize = 4;    // the cue identifier
+                            constexpr uint32 regionHeaderSize = 20;  // the cue identifier and the region fields
 
-                            if (adtlChunkType == chunkName ("labl") || adtlChunkType == chunkName ("note"))
+                            while (input->getPosition() < chunkEnd && ! input->isExhausted())
                             {
-                                String prefix;
+                                auto adtlChunkType = input->readInt();
+                                auto adtlLength = (uint32) input->readInt();
 
-                                if (adtlChunkType == chunkName ("labl"))
-                                    prefix << "CueLabel" << cueLabelIndex++;
-                                else if (adtlChunkType == chunkName ("note"))
-                                    prefix << "CueNote" << cueNoteIndex++;
+                                // A sub-chunk can't extend beyond the end of the enclosing LIST chunk
+                                if (chunkEnd - input->getPosition() < (int64) adtlLength)
+                                    break;
 
-                                auto identifier = (uint32) input->readInt();
-                                auto stringLength = (int) adtlLength - 4;
+                                auto adtlChunkEnd = input->getPosition() + (adtlLength + (adtlLength & 1));
 
-                                MemoryBlock textBlock;
-                                input->readIntoMemoryBlock (textBlock, stringLength);
+                                if ((adtlChunkType == chunkName ("labl") || adtlChunkType == chunkName ("note"))
+                                    && labelHeaderSize <= adtlLength)
+                                {
+                                    String prefix;
 
-                                dict[prefix + "Identifier"] = String (identifier);
-                                dict[prefix + "Text"] = textBlock.toString();
+                                    if (adtlChunkType == chunkName ("labl"))
+                                        prefix << "CueLabel" << cueLabelIndex++;
+                                    else if (adtlChunkType == chunkName ("note"))
+                                        prefix << "CueNote" << cueNoteIndex++;
+
+                                    auto identifier = (uint32) input->readInt();
+                                    auto stringLength = (int) (adtlLength - labelHeaderSize);
+
+                                    MemoryBlock textBlock;
+                                    input->readIntoMemoryBlock (textBlock, stringLength);
+
+                                    dict[prefix + "Identifier"] = String (identifier);
+                                    dict[prefix + "Text"] = textBlock.toString();
+                                }
+                                else if (adtlChunkType == chunkName ("ltxt") && regionHeaderSize <= adtlLength)
+                                {
+                                    auto prefix = "CueRegion" + String (cueRegionIndex++);
+                                    auto identifier     = (uint32) input->readInt();
+                                    auto sampleLength   = (uint32) input->readInt();
+                                    auto purpose        = (uint32) input->readInt();
+                                    auto country        = (uint16) input->readShort();
+                                    auto language       = (uint16) input->readShort();
+                                    auto dialect        = (uint16) input->readShort();
+                                    auto codePage       = (uint16) input->readShort();
+                                    auto stringLength   = (int) (adtlLength - regionHeaderSize);
+
+                                    MemoryBlock textBlock;
+                                    input->readIntoMemoryBlock (textBlock, stringLength);
+
+                                    dict[prefix + "Identifier"]   = String (identifier);
+                                    dict[prefix + "SampleLength"] = String (sampleLength);
+                                    dict[prefix + "Purpose"]      = String (purpose);
+                                    dict[prefix + "Country"]      = String (country);
+                                    dict[prefix + "Language"]     = String (language);
+                                    dict[prefix + "Dialect"]      = String (dialect);
+                                    dict[prefix + "CodePage"]     = String (codePage);
+                                    dict[prefix + "Text"]         = textBlock.toString();
+                                }
+
+                                input->setPosition (adtlChunkEnd);
                             }
-                            else if (adtlChunkType == chunkName ("ltxt"))
-                            {
-                                auto prefix = "CueRegion" + String (cueRegionIndex++);
-                                auto identifier     = (uint32) input->readInt();
-                                auto sampleLength   = (uint32) input->readInt();
-                                auto purpose        = (uint32) input->readInt();
-                                auto country        = (uint16) input->readShort();
-                                auto language       = (uint16) input->readShort();
-                                auto dialect        = (uint16) input->readShort();
-                                auto codePage       = (uint16) input->readShort();
-                                auto stringLength   = adtlLength - 20;
-
-                                MemoryBlock textBlock;
-                                input->readIntoMemoryBlock (textBlock, (int) stringLength);
-
-                                dict[prefix + "Identifier"]   = String (identifier);
-                                dict[prefix + "SampleLength"] = String (sampleLength);
-                                dict[prefix + "Purpose"]      = String (purpose);
-                                dict[prefix + "Country"]      = String (country);
-                                dict[prefix + "Language"]     = String (language);
-                                dict[prefix + "Dialect"]      = String (dialect);
-                                dict[prefix + "CodePage"]     = String (codePage);
-                                dict[prefix + "Text"]         = textBlock.toString();
-                            }
-
-                            input->setPosition (adtlChunkEnd);
                         }
                     }
-                }
-                else if (chunkType == chunkName ("acid"))
-                {
-                    AcidChunk (*input, length).addToMetadata (dict);
-                }
-                else if (chunkType == chunkName ("Trkn"))
-                {
-                    MemoryBlock tracktion;
-                    input->readIntoMemoryBlock (tracktion, (ssize_t) length);
-                    dict[WavAudioFormat::tracktionLoopInfo] = tracktion.toString();
-                }
-                else if (chunkType == chunkName ("clm "))
-                {
-                    MemoryBlock xfer;
-                    input->readIntoMemoryBlock (xfer, (ssize_t) length);
-
-                    auto str = xfer.toString();
-                    if (str.startsWith ("<!>"))
+                    else if (chunkType == chunkName ("acid"))
                     {
-                        str = str.substring (3);
-
-                        dict["xferSamplesPerFrame"] = str.upToFirstOccurrenceOf (" ", false, false);
-                        dict["xferInterpolation"]   = str.fromFirstOccurrenceOf (" ", false, false).substring (0, 1);
-                        dict["xferFactory"]         = str.fromFirstOccurrenceOf (" ", false, false).substring (1, 2);
+                        AcidChunk (*input, length).addToMetadata (dict);
                     }
-                }
-                else if (chunkEnd <= input->getPosition())
-                {
-                    break;
+                    else if (chunkType == chunkName ("Trkn"))
+                    {
+                        MemoryBlock tracktion;
+                        input->readIntoMemoryBlock (tracktion, (ssize_t) length);
+                        dict[WavAudioFormat::tracktionLoopInfo] = tracktion.toString();
+                    }
+                    else if (chunkType == chunkName ("clm "))
+                    {
+                        MemoryBlock xfer;
+                        input->readIntoMemoryBlock (xfer, (ssize_t) length);
+
+                        auto str = xfer.toString();
+                        if (str.startsWith ("<!>"))
+                        {
+                            str = str.substring (3);
+
+                            dict["xferSamplesPerFrame"] = str.upToFirstOccurrenceOf (" ", false, false);
+                            dict["xferInterpolation"]   = str.fromFirstOccurrenceOf (" ", false, false).substring (0, 1);
+                            dict["xferFactory"]         = str.fromFirstOccurrenceOf (" ", false, false).substring (1, 2);
+                        }
+                    }
+                    else if (chunkEnd <= input->getPosition())
+                    {
+                        break;
+                    }
                 }
 
                 input->setPosition (chunkEnd);
@@ -1540,23 +1554,23 @@ public:
     }
 
     //==============================================================================
-    bool readSamples (int* const* destSamples, int numDestChannels, int startOffsetInDestBuffer,
-                      int64 startSampleInFile, int numSamples) override
+    bool readSampleData (ChannelsSlice& destChannels, int64 startSampleInFile) override
     {
-        clearSamplesBeyondAvailableLength (destSamples, numDestChannels, startOffsetInDestBuffer,
-                                           startSampleInFile, numSamples, lengthInSamples);
+        constexpr int stackBufferSize = 480 * 3 * 4; // (keep this a multiple of 3)
+        char stackBuffer[stackBufferSize];
+        HeapBlock<char> heapBuffer;
 
-        if (numSamples <= 0)
-            return true;
+        if (stackBufferSize < bytesPerFrame)
+            heapBuffer.malloc ((size_t) bytesPerFrame);
+
+        auto* tempBuffer = heapBuffer != nullptr ? heapBuffer.getData() : stackBuffer;
+        const auto maxFramesPerBlock = jmax (stackBufferSize, bytesPerFrame) / bytesPerFrame;
 
         input->setPosition (dataChunkStart + startSampleInFile * bytesPerFrame);
 
-        while (numSamples > 0)
+        while (destChannels.getNumFramesRemaining() > 0)
         {
-            const int tempBufSize = 480 * 3 * 4; // (keep this a multiple of 3)
-            char tempBuffer[tempBufSize];
-
-            auto numThisTime = jmin (tempBufSize / bytesPerFrame, numSamples);
+            const auto numThisTime = (int) jmin ((int64) maxFramesPerBlock, destChannels.getNumFramesRemaining());
             auto bytesRead = input->read (tempBuffer, numThisTime * bytesPerFrame);
 
             if (bytesRead < numThisTime * bytesPerFrame)
@@ -1565,28 +1579,55 @@ public:
                 zeromem (tempBuffer + bytesRead, (size_t) (numThisTime * bytesPerFrame - bytesRead));
             }
 
-            copySampleData (bitsPerSample, usesFloatingPointData,
-                            destSamples, startOffsetInDestBuffer, numDestChannels,
-                            tempBuffer, (int) numChannels, numThisTime);
-
-            startOffsetInDestBuffer += numThisTime;
-            numSamples -= numThisTime;
+            copySampleData (bitsPerSample, usesFloatingPointData, destChannels, tempBuffer, (int) numChannels, numThisTime);
         }
 
         return true;
     }
 
-    static void copySampleData (unsigned int numBitsPerSample, const bool floatingPointData,
-                                int* const* destSamples, int startOffsetInDestBuffer, int numDestChannels,
+    static void copySampleData (unsigned int numBitsPerSample, bool floatingPointData, ChannelsSlice& dest,
                                 const void* sourceData, int numberOfChannels, int numSamples) noexcept
     {
         switch (numBitsPerSample)
         {
-            case 8:     ReadHelper<AudioData::Int32, AudioData::UInt8, AudioData::LittleEndian>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples); break;
-            case 16:    ReadHelper<AudioData::Int32, AudioData::Int16, AudioData::LittleEndian>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples); break;
-            case 24:    ReadHelper<AudioData::Int32, AudioData::Int24, AudioData::LittleEndian>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples); break;
-            case 32:    if (floatingPointData) ReadHelper<AudioData::Float32, AudioData::Float32, AudioData::LittleEndian>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples);
-                        else                   ReadHelper<AudioData::Int32,   AudioData::Int32,   AudioData::LittleEndian>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples);
+            case 8:     dest.writeInterleavedSamplesFrom<AudioData::UInt8, AudioData::LittleEndian> (sourceData, numberOfChannels, numSamples); break;
+            case 16:    dest.writeInterleavedSamplesFrom<AudioData::Int16, AudioData::LittleEndian> (sourceData, numberOfChannels, numSamples); break;
+            case 24:    dest.writeInterleavedSamplesFrom<AudioData::Int24, AudioData::LittleEndian> (sourceData, numberOfChannels, numSamples); break;
+            case 32:    if (floatingPointData) dest.writeInterleavedSamplesFrom<AudioData::Float32, AudioData::LittleEndian> (sourceData, numberOfChannels, numSamples);
+                        else                   dest.writeInterleavedSamplesFrom<AudioData::Int32,   AudioData::LittleEndian> (sourceData, numberOfChannels, numSamples);
+                        break;
+            case 64:    if (floatingPointData) dest.writeInterleavedSamplesFrom<AudioData::Float64, AudioData::LittleEndian> (sourceData, numberOfChannels, numSamples);
+                        else                   jassertfalse; // 64-bit integer samples are not supported
+                        break;
+            default:    jassertfalse; break;
+        }
+    }
+
+    template <typename FloatType>
+    static void copySampleDataAsFloatingPoint (unsigned int numBitsPerSample,
+                                               const bool floatingPointData,
+                                               FloatType* const* destSamples,
+                                               int startOffsetInDestBuffer,
+                                               int numDestChannels,
+                                               const void* sourceData,
+                                               int numberOfChannels,
+                                               int numSamples) noexcept
+    {
+        static_assert (std::is_same_v<FloatType, float> || std::is_same_v<FloatType, double>,
+                       "This function only supports float and double types");
+
+        using Dest = std::conditional_t<std::is_same_v<FloatType, float>, AudioData::Float32, AudioData::Float64>;
+
+        switch (numBitsPerSample)
+        {
+            case 8:     ReadHelper<Dest, AudioData::UInt8, AudioData::LittleEndian>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples); break;
+            case 16:    ReadHelper<Dest, AudioData::Int16, AudioData::LittleEndian>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples); break;
+            case 24:    ReadHelper<Dest, AudioData::Int24, AudioData::LittleEndian>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples); break;
+            case 32:    if (floatingPointData) ReadHelper<Dest, AudioData::Float32, AudioData::LittleEndian>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples);
+                        else                   ReadHelper<Dest, AudioData::Int32,   AudioData::LittleEndian>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples);
+                        break;
+            case 64:    if (floatingPointData) ReadHelper<Dest, AudioData::Float64, AudioData::LittleEndian>::read (destSamples, startOffsetInDestBuffer, numDestChannels, sourceData, numberOfChannels, numSamples);
+                        else                   jassertfalse; // 64-bit integer samples are not supported
                         break;
             default:    jassertfalse; break;
         }
@@ -1630,6 +1671,16 @@ public:
         return wavFileChannelLayout;
     }
 
+    bool hasValidFormat() const
+    {
+        const auto hasSupportedBitDepth = bitsPerSample == 8 || bitsPerSample == 16
+                                       || bitsPerSample == 24 || bitsPerSample == 32
+                                       || (bitsPerSample == 64 && usesFloatingPointData);
+
+        return sampleRate > 0 && numChannels > 0 && hasSupportedBitDepth
+            && bytesPerFrame == (int) (numChannels * bitsPerSample / 8);
+    }
+
     int64 bwavChunkStart = 0, bwavSize = 0;
     int64 dataChunkStart = 0, dataLength = 0;
     int bytesPerFrame = 0;
@@ -1655,10 +1706,13 @@ public:
         using namespace WavFileHelpers;
         using SampleFormat = AudioFormatWriterOptions::SampleFormat;
 
-        // The floating point format is only supported with a bit depth of 32
-        jassert (sampleFormat != SampleFormat::floatingPoint || bits == 32);
+        // The floating point format is only supported with a bit depth of 32 or 64
+        jassert (sampleFormat != SampleFormat::floatingPoint || bits == 32 || bits == 64);
 
-        usesFloatingPointData = bits == 32 && sampleFormat != SampleFormat::integral;
+        // Only floating point format is supported with a bit depth of 64
+        jassert (bits != 64 || sampleFormat != SampleFormat::integral);
+
+        usesFloatingPointData = bits == 64 || (bits == 32 && sampleFormat != SampleFormat::integral);
 
         if (! metadataValues.empty())
         {
@@ -1691,23 +1745,31 @@ public:
     }
 
     //==============================================================================
-    bool write (const int** data, int numSamples) override
+    bool writeSampleData (ConstChannelsSlice& source) override
     {
-        jassert (numSamples >= 0);
-        jassert (data != nullptr && *data != nullptr); // the input must contain at least one channel!
+        jassert (source.getNumChannels() > 0); // the input must contain at least one channel!
 
         if (writeFailed)
             return false;
 
-        auto bytes = numChannels * (size_t) numSamples * bitsPerSample / 8;
+        const auto numSamples = source.getNumFramesRemaining();
+
+        if (numSamples <= 0)
+            return true;
+
+        const auto numSamplesPerChannel = (size_t) numSamples;
+        auto bytes = numChannels * numSamplesPerChannel * bitsPerSample / 8;
         tempBlock.ensureSize (bytes, false);
 
         switch (bitsPerSample)
         {
-            case 8:     WriteHelper<AudioData::UInt8, AudioData::Int32, AudioData::LittleEndian>::write (tempBlock.getData(), (int) numChannels, data, numSamples); break;
-            case 16:    WriteHelper<AudioData::Int16, AudioData::Int32, AudioData::LittleEndian>::write (tempBlock.getData(), (int) numChannels, data, numSamples); break;
-            case 24:    WriteHelper<AudioData::Int24, AudioData::Int32, AudioData::LittleEndian>::write (tempBlock.getData(), (int) numChannels, data, numSamples); break;
-            case 32:    WriteHelper<AudioData::Int32, AudioData::Int32, AudioData::LittleEndian>::write (tempBlock.getData(), (int) numChannels, data, numSamples); break;
+            case 8:     source.readInterleavedSamplesInto<AudioData::UInt8,   AudioData::LittleEndian> (tempBlock.getData(), (int) numChannels, numSamples); break;
+            case 16:    source.readInterleavedSamplesInto<AudioData::Int16,   AudioData::LittleEndian> (tempBlock.getData(), (int) numChannels, numSamples); break;
+            case 24:    source.readInterleavedSamplesInto<AudioData::Int24,   AudioData::LittleEndian> (tempBlock.getData(), (int) numChannels, numSamples); break;
+            case 32:    if (usesFloatingPointData) source.readInterleavedSamplesInto<AudioData::Float32, AudioData::LittleEndian> (tempBlock.getData(), (int) numChannels, numSamples);
+                        else                       source.readInterleavedSamplesInto<AudioData::Int32,   AudioData::LittleEndian> (tempBlock.getData(), (int) numChannels, numSamples);
+                        break;
+            case 64:    source.readInterleavedSamplesInto<AudioData::Float64, AudioData::LittleEndian> (tempBlock.getData(), (int) numChannels, numSamples); break;
             default:    jassertfalse; break;
         }
 
@@ -1840,7 +1902,7 @@ private:
 
         output->writeShort ((short) numChannels);
         output->writeInt ((int) sampleRate);
-        output->writeInt ((int) ((double) bytesPerFrame * sampleRate)); // nAvgBytesPerSec
+        output->writeInt ((int) (uint32) ((double) bytesPerFrame * sampleRate)); // nAvgBytesPerSec
         output->writeShort ((short) bytesPerFrame); // nBlockAlign
         output->writeShort ((short) bitsPerSample); // wBitsPerSample
 
@@ -1927,14 +1989,9 @@ public:
     {
     }
 
-    bool readSamples (int* const* destSamples, int numDestChannels, int startOffsetInDestBuffer,
-                      int64 startSampleInFile, int numSamples) override
+    bool readSampleData (ChannelsSlice& destChannels, int64 startSampleInFile) override
     {
-        clearSamplesBeyondAvailableLength (destSamples, numDestChannels, startOffsetInDestBuffer,
-                                           startSampleInFile, numSamples, lengthInSamples);
-
-        if (numSamples <= 0)
-            return true;
+        const auto numSamples = (int) destChannels.getNumFramesRemaining();
 
         if (map == nullptr || ! mappedSection.contains (Range<int64> (startSampleInFile, startSampleInFile + numSamples)))
         {
@@ -1942,8 +1999,7 @@ public:
             return false;
         }
 
-        WavAudioFormatReader::copySampleData (bitsPerSample, usesFloatingPointData,
-                                              destSamples, startOffsetInDestBuffer, numDestChannels,
+        WavAudioFormatReader::copySampleData (bitsPerSample, usesFloatingPointData, destChannels,
                                               sampleToPointer (startSampleInFile), (int) numChannels, numSamples);
         return true;
     }
@@ -1960,19 +2016,14 @@ public:
             return;
         }
 
-        auto dest = &result;
-        auto source = sampleToPointer (sample);
-
-        switch (bitsPerSample)
-        {
-            case 8:     ReadHelper<AudioData::Float32, AudioData::UInt8, AudioData::LittleEndian>::read (dest, 0, 1, source, 1, num); break;
-            case 16:    ReadHelper<AudioData::Float32, AudioData::Int16, AudioData::LittleEndian>::read (dest, 0, 1, source, 1, num); break;
-            case 24:    ReadHelper<AudioData::Float32, AudioData::Int24, AudioData::LittleEndian>::read (dest, 0, 1, source, 1, num); break;
-            case 32:    if (usesFloatingPointData) ReadHelper<AudioData::Float32, AudioData::Float32, AudioData::LittleEndian>::read (dest, 0, 1, source, 1, num);
-                        else                       ReadHelper<AudioData::Float32, AudioData::Int32,   AudioData::LittleEndian>::read (dest, 0, 1, source, 1, num);
-                        break;
-            default:    jassertfalse; break;
-        }
+        WavAudioFormatReader::copySampleDataAsFloatingPoint (bitsPerSample,
+                                                             usesFloatingPointData,
+                                                             &result,
+                                                             0,
+                                                             1,
+                                                             sampleToPointer (sample),
+                                                             1,
+                                                             num);
     }
 
     void readMaxLevels (int64 startSampleInFile, int64 numSamples, Range<float>* results, int numChannelsToRead) override
@@ -1996,6 +2047,9 @@ public:
             case 24:    scanMinAndMax<AudioData::Int24> (startSampleInFile, numSamples, results, numChannelsToRead); break;
             case 32:    if (usesFloatingPointData) scanMinAndMax<AudioData::Float32> (startSampleInFile, numSamples, results, numChannelsToRead);
                         else                       scanMinAndMax<AudioData::Int32>   (startSampleInFile, numSamples, results, numChannelsToRead);
+                        break;
+            case 64:    if (usesFloatingPointData) scanMinAndMax<AudioData::Float64> (startSampleInFile, numSamples, results, numChannelsToRead);
+                        else                       jassertfalse; // 64-bit integer samples are not supported
                         break;
             default:    jassertfalse; break;
         }
@@ -2026,7 +2080,7 @@ Array<int> WavAudioFormat::getPossibleSampleRates()
 
 Array<int> WavAudioFormat::getPossibleBitDepths()
 {
-    return { 8, 16, 24, 32 };
+    return { 8, 16, 24, 32, 64 };
 }
 
 bool WavAudioFormat::canDoStereo()  { return true; }
@@ -2060,8 +2114,10 @@ AudioFormatReader* WavAudioFormat::createReaderFor (InputStream* sourceStream, b
     }
    #endif
 
-    if (r->sampleRate > 0 && r->numChannels > 0 && r->bytesPerFrame > 0 && r->bitsPerSample <= 32)
+    if (r->hasValidFormat())
+    {
         return r.release();
+    }
 
     if (! deleteStreamIfOpeningFails)
         r->input = nullptr;
@@ -2080,7 +2136,7 @@ MemoryMappedAudioFormatReader* WavAudioFormat::createMemoryMappedReader (FileInp
     {
         WavAudioFormatReader reader (fin);
 
-        if (reader.lengthInSamples > 0)
+        if (reader.hasValidFormat() && reader.lengthInSamples > 0)
             return new MemoryMappedWavReader (fin->getFile(), reader);
     }
 
@@ -2093,7 +2149,16 @@ std::unique_ptr<AudioFormatWriter> WavAudioFormat::createWriterFor (std::unique_
     if (streamToWriteTo == nullptr || ! getPossibleBitDepths().contains (options.getBitsPerSample()))
         return nullptr;
 
-    const auto layout = options.getChannelLayout().value_or (WavFileHelpers::canonicalWavChannelSet (options.getNumChannels()));
+    const auto numChannels = options.getNumChannels();
+    const auto bytesPerFrame = (int64) numChannels * options.getBitsPerSample() / 8;
+    const auto bytesPerSecond = (double) bytesPerFrame * options.getSampleRate();
+
+    if (numChannels <= 0
+        || std::numeric_limits<uint16>::max() < bytesPerFrame
+        || (double) std::numeric_limits<uint32>::max() < bytesPerSecond)
+        return nullptr;
+
+    const auto layout = options.getChannelLayout().value_or (WavFileHelpers::canonicalWavChannelSet (numChannels));
 
     if (! isChannelLayoutSupported (layout))
         return nullptr;
@@ -2123,6 +2188,8 @@ namespace WavFileHelpers
                                            AudioFormatWriter::Options{}.withSampleRate (reader->sampleRate)
                                                                        .withNumChannels ((int) reader->numChannels)
                                                                        .withBitsPerSample ((int) reader->bitsPerSample)
+                                                                       .withSampleFormat (reader->usesFloatingPointData ? AudioFormatWriter::Options::SampleFormat::floatingPoint
+                                                                                                                        : AudioFormatWriter::Options::SampleFormat::integral)
                                                                        .withMetadataValues (metadata));
 
         if (writer == nullptr)
@@ -2379,7 +2446,7 @@ struct WaveAudioFormatTests final : public UnitTest
                                         0.8f,
                                         1.0f };
 
-            const int* ptr = (int*) dataIn.data();
+            const float* ptr = dataIn.data();
 
             WavFormatWriterTestData floatingPointTestData { &ptr,
                                                             dataIn.size(),
@@ -2402,6 +2469,263 @@ struct WaveAudioFormatTests final : public UnitTest
 
             for (auto [index, value] : enumerate (dataOut, size_t{}))
                 expect (approximatelyEqual (value, dataIn[index]));
+        }
+
+        {
+            beginTest ("Writing 64-bit float samples should work");
+
+            // Let's go past 8 decimals but stay below 15 to be in the double's
+            // range for accurate decimals.
+            std::vector<double> dataIn { -1.0,
+                                         -0.8,
+                                         -0.61234567890123,
+                                          0.0,
+                                          0.31234567890123,
+                                          0.8,
+                                          1.0 };
+
+            const auto* channelPtr = dataIn.data();
+
+            WavFormatWriterTestData floatingPointTestData { &channelPtr,
+                                                            dataIn.size(),
+                                                            AudioFormatWriterOptions::SampleFormat::floatingPoint };
+
+            auto* reader = floatingPointTestData.getReader();
+
+            if (reader == nullptr)
+            {
+                expect (false, "WavFormatReader should be non-null");
+                return;
+            }
+
+            std::vector<double> dataOut ((size_t) reader->lengthInSamples);
+            double* const outPtr = dataOut.data();
+            reader->read (&outPtr, 1, 0, (int) dataOut.size(), false);
+
+            expect (reader->usesFloatingPointData == true);
+            expect (dataIn.size() == dataOut.size());
+
+            for (auto [index, value] : enumerate (dataOut, size_t{}))
+                expect (exactlyEqual (value, dataIn[index]));
+        }
+
+        for (const auto sampleFormat : { AudioFormatWriterOptions::SampleFormat::automatic,
+                                         AudioFormatWriterOptions::SampleFormat::floatingPoint })
+        {
+            beginTest ("Writing double samples to a 32-bit float file should work");
+
+            std::vector<double> dataIn { -1.0,
+                                         -0.8,
+                                         -0.61234567890123,
+                                          0.0,
+                                          0.31234567890123,
+                                          0.8,
+                                          1.0 };
+
+            const auto* channelPtr = dataIn.data();
+
+            WavFormatWriterTestData floatingPointTestData { &channelPtr,
+                                                            dataIn.size(),
+                                                            sampleFormat,
+                                                            32 };
+
+            auto* reader = floatingPointTestData.getReader();
+
+            if (reader == nullptr)
+            {
+                expect (false, "WavFormatReader should be non-null");
+                return;
+            }
+
+            std::vector<float> dataOut ((size_t) reader->lengthInSamples);
+            float* const outPtr = dataOut.data();
+            reader->read (&outPtr, 1, 0, (int) dataOut.size());
+
+            expect (reader->usesFloatingPointData == true);
+            expect (reader->bitsPerSample == 32);
+            expect (dataIn.size() == dataOut.size());
+
+            for (auto [index, value] : enumerate (dataOut, size_t{}))
+                expect (approximatelyEqual (value, (float) dataIn[index]));
+        }
+
+        {
+            beginTest ("Replacing the metadata in a 64-bit float file preserves the samples");
+
+            const std::vector<double> dataIn { -1.0,
+                                               -0.8,
+                                               -0.61234567890123,
+                                                0.0,
+                                                0.31234567890123,
+                                                0.8,
+                                                1.0 };
+
+            expectReplacingMetadataPreservesSamples (dataIn, 64, AudioFormatWriterOptions::SampleFormat::floatingPoint);
+        }
+
+        {
+            beginTest ("Replacing the metadata in a 32-bit integer file preserves the sample format and the samples");
+
+            const auto minimum = std::numeric_limits<int>::min();
+            const auto maximum = std::numeric_limits<int>::max();
+
+            const std::vector<int> dataIn { minimum,
+                                            minimum + 1,
+                                            minimum + 999,
+                                            0,
+                                            1,
+                                            maximum - 1001,
+                                            maximum - 1,
+                                            maximum };
+
+            expectReplacingMetadataPreservesSamples (dataIn, 32, AudioFormatWriterOptions::SampleFormat::integral);
+        }
+
+        for (const auto bitsPerSample : { 8, 16, 24, 32 })
+        {
+            beginTest ("Writing double samples to a " + String (bitsPerSample) + "-bit integer file should work");
+
+            std::vector<double> dataIn { -1.0,
+                                         -0.8,
+                                         -0.61234567890123,
+                                          0.0,
+                                          0.31234567890123,
+                                          0.8,
+                                          1.0 };
+
+            const auto* channelPtr = dataIn.data();
+
+            WavFormatWriterTestData integralTestData { &channelPtr,
+                                                       dataIn.size(),
+                                                       AudioFormatWriterOptions::SampleFormat::integral,
+                                                       bitsPerSample };
+
+            auto* reader = integralTestData.getReader();
+
+            if (reader == nullptr)
+            {
+                expect (false, "WavFormatReader should be non-null");
+                return;
+            }
+
+            std::vector<double> dataOut ((size_t) reader->lengthInSamples);
+            double* const outPtr = dataOut.data();
+            reader->read (&outPtr, 1, 0, (int) dataOut.size(), false);
+
+            expect (reader->usesFloatingPointData == false);
+            expect ((int) reader->bitsPerSample == bitsPerSample);
+            expect (dataIn.size() == dataOut.size());
+
+            // The samples should be accurate to a single quantisation step
+            const auto tolerance = std::ldexp (1.0, 1 - bitsPerSample);
+
+            for (auto [index, value] : enumerate (dataOut, size_t{}))
+                expect (std::abs (value - dataIn[index]) <= tolerance);
+        }
+
+        {
+            beginTest ("Single-precision samples can be written to and read from a 64-bit float file");
+
+            std::vector<float> dataIn { -1.0f,
+                                        -0.8f,
+                                        0.0f,
+                                        0.8f,
+                                        1.0f };
+
+            const float* ptr = dataIn.data();
+
+            WavFormatWriterTestData floatingPointTestData { &ptr,
+                                                            dataIn.size(),
+                                                            AudioFormatWriterOptions::SampleFormat::floatingPoint,
+                                                            64 };
+
+            auto* reader = floatingPointTestData.getReader();
+
+            if (reader == nullptr)
+            {
+                expect (false, "WavFormatReader should be non-null");
+                return;
+            }
+
+            expect (reader->usesFloatingPointData == true);
+            expect (reader->bitsPerSample == 64);
+            expect ((size_t) reader->lengthInSamples == dataIn.size());
+
+            std::vector<double> doublesOut ((size_t) reader->lengthInSamples);
+            double* const doublesOutPtr = doublesOut.data();
+            reader->read (&doublesOutPtr, 1, 0, (int) doublesOut.size(), false);
+
+            for (auto [index, value] : enumerate (doublesOut, size_t{}))
+                expect (exactlyEqual (value, (double) dataIn[index]));
+
+            std::vector<float> floatsOut ((size_t) reader->lengthInSamples);
+            float* const floatsOutPtr = floatsOut.data();
+            reader->read (&floatsOutPtr, 1, 0, (int) floatsOut.size());
+
+            for (auto [index, value] : enumerate (floatsOut, size_t{}))
+                expect (exactlyEqual (value, dataIn[index]));
+        }
+
+        {
+            beginTest ("Memory-mapped readers can read 64-bit float files");
+
+            const std::vector<double> left  { -1.0, -0.61234567890123, 0.0, 0.31234567890123, 0.8, 1.0 };
+            const std::vector<double> right { 0.5, 0.25, -0.25, -0.5, 0.125, -0.75 };
+            const auto numSamples = (int) left.size();
+
+            TemporaryFile tempFile (".wav");
+            const auto file = tempFile.getFile();
+
+            WavAudioFormat wavFormat;
+
+            {
+                std::unique_ptr<OutputStream> stream = file.createOutputStream();
+                auto writer = wavFormat.createWriterFor (stream,
+                                                         AudioFormatWriterOptions{}.withSampleRate (48000.0)
+                                                                                   .withNumChannels (2)
+                                                                                   .withBitsPerSample (64));
+                expect (writer != nullptr);
+
+                if (writer == nullptr)
+                    return;
+
+                const double* channels[] { left.data(), right.data() };
+                expect (writer->writeFromDoubleArrays (channels, 2, numSamples));
+            }
+
+            auto reader = rawToUniquePtr (wavFormat.createMemoryMappedReader (file));
+            expect (reader != nullptr);
+
+            if (reader == nullptr)
+                return;
+
+            expect (reader->mapEntireFile());
+            expect (reader->bitsPerSample == 64);
+            expect (reader->usesFloatingPointData == true);
+
+            std::vector<double> leftOut ((size_t) numSamples), rightOut ((size_t) numSamples);
+            double* const outPtrs[] { leftOut.data(), rightOut.data() };
+            expect (reader->read (outPtrs, 2, 0, numSamples, false));
+
+            expect (left == leftOut);
+            expect (right == rightOut);
+
+            constexpr auto sentinel = 1234.5f;
+
+            for (int i = 0; i < numSamples; ++i)
+            {
+                float result[] { sentinel, sentinel };
+                reader->getSample (i, result);
+
+                expect (exactlyEqual (result[0], (float) left[(size_t) i]));
+                expect (exactlyEqual (result[1], (float) right[(size_t) i]));
+            }
+
+            Range<float> levels[] { { sentinel, sentinel }, { sentinel, sentinel } };
+            reader->readMaxLevels (0, numSamples, levels, 2);
+
+            expect (levels[0] == Range<float> (-1.0f, 1.0f));
+            expect (levels[1] == Range<float> (-0.75f, 0.5f));
         }
 
         {
@@ -2449,18 +2773,195 @@ struct WaveAudioFormatTests final : public UnitTest
                 expectEquals (reader->metadataValues["CueLabel0Text"], String ("ab"));
             }
         }
+
+        {
+            beginTest ("Files declaring an unsupported bit depth are rejected");
+
+            const auto wav = createPcmWav (1, 12, 8, std::vector<uint8> (8, 0x80));
+            expect (createReader (wav) == nullptr);
+        }
+
+        {
+            beginTest ("Files with the maximum channel count can be read");
+
+            // 8-bit is the widest depth for which a frame of the maximum channel count fits the block-align field
+            constexpr auto numChannels = std::numeric_limits<uint16>::max();
+            constexpr int numFrames = 2;
+            const auto dataBytes = createInterleavedPattern (numChannels, numFrames);
+
+            const auto wav = createPcmWav (numChannels, 8, (uint32) dataBytes.size(), dataBytes);
+            const auto reader = createReader (wav);
+            expect (reader != nullptr);
+
+            if (reader == nullptr)
+                return;
+
+            expectEquals ((int) reader->numChannels, (int) numChannels);
+            expectEquals (reader->lengthInSamples, (int64) numFrames);
+
+            AudioBuffer<float> result (numChannels, numFrames);
+            expect (reader->read (&result, 0, numFrames, 0, true, true));
+
+            for (const int channel : { 0, 1, (int) numChannels - 1 })
+                for (int frame = 0; frame < numFrames; ++frame)
+                    expect (approximatelyEqual (result.getSample (channel, frame), expectedUnsigned8BitSample (channel, frame)));
+        }
+
+        {
+            beginTest ("Writers are not created for channel counts or frame sizes that the header cannot describe");
+
+            constexpr auto maxChannels = std::numeric_limits<uint16>::max();
+
+            expect (createWriter (0, 8) == nullptr);
+            expect (createWriter (maxChannels + 1, 8) == nullptr);
+            expect (createWriter (maxChannels, 16) == nullptr);
+            expect (createWriter (maxChannels, 8, 96000.0) == nullptr);
+            expect (createWriter (maxChannels, 8) != nullptr);
+        }
+
+        {
+            beginTest ("Implausibly large metadata chunks are skipped");
+
+            const auto wav = createPcm8Wav (2, { 0x80, 0x81 }, [] (OutputStream& out)
+            {
+                out.writeInt (WavFileHelpers::chunkName ("bext"));
+                out.writeInt ((int) 0x80000000);
+            });
+
+            // A stream of unknown length can't reject the chunk for being longer than the stream
+            const auto reader = rawToUniquePtr (WavAudioFormat().createReaderFor (new UnknownLengthInputStream (wav), true));
+            expect (reader != nullptr);
+
+            if (reader != nullptr)
+            {
+                expectEquals (reader->lengthInSamples, (int64) 2);
+                expect (! reader->metadataValues.containsKey (WavAudioFormat::bwavDescription));
+            }
+        }
+
+        {
+            beginTest ("Malformed cue label sub-chunks are not read beyond their LIST chunk");
+
+            const auto wav = createPcm8Wav (2, { 0x80, 0x81 }, [] (OutputStream& out)
+            {
+                out.writeInt (WavFileHelpers::chunkName ("LIST"));
+                out.writeInt (4 + 8 + 2 + 8 + 7 + 1);               // adtl, a truncated label, a valid label and its pad byte
+                out.writeInt (WavFileHelpers::chunkName ("adtl"));
+                out.writeInt (WavFileHelpers::chunkName ("labl"));
+                out.writeInt (2);                                   // too short to hold a cue ID
+                out.writeShort (0);
+                out.writeInt (WavFileHelpers::chunkName ("labl"));
+                out.writeInt (7);
+                out.writeInt (1);
+                out.write ("ab\0", 3);
+                out.writeByte (0);
+
+                out.writeInt (WavFileHelpers::chunkName ("LIST"));
+                out.writeInt (4 + 8);                               // adtl and a note header with no body
+                out.writeInt (WavFileHelpers::chunkName ("adtl"));
+                out.writeInt (WavFileHelpers::chunkName ("note"));
+                out.writeInt (1000);                                // longer than the enclosing chunk
+            });
+
+            const auto reader = createReader (wav);
+            expect (reader != nullptr);
+
+            if (reader != nullptr)
+            {
+                expectEquals (reader->metadataValues["NumCueLabels"], String ("1"));
+                expectEquals (reader->metadataValues["CueLabel0Text"], String ("ab"));
+                expect (! reader->metadataValues.containsKey ("CueNote0Text"));
+            }
+        }
+
+        {
+            beginTest ("A truncated LIST chunk on a stream of unknown length does not hang the reader");
+
+            const auto wav = createPcm8Wav (2, { 0x80, 0x81 }, [] (OutputStream& out)
+            {
+                out.writeInt (WavFileHelpers::chunkName ("LIST"));
+                out.writeInt (100);                                 // claims more than the stream holds
+                out.writeInt (WavFileHelpers::chunkName ("adtl"));
+            });
+
+            const auto reader = rawToUniquePtr (WavAudioFormat().createReaderFor (new UnknownLengthInputStream (wav), true));
+            expect (reader != nullptr);
+
+            if (reader != nullptr)
+                expectEquals (reader->lengthInSamples, (int64) 2);
+        }
     }
 
 private:
+    /*  Writes the samples to a file with the specified format, replaces the metadata in the file,
+        and checks that the format and the samples are unchanged.
+    */
+    template <typename SampleType>
+    void expectReplacingMetadataPreservesSamples (const std::vector<SampleType>& dataIn,
+                                                  int bitsPerSample,
+                                                  AudioFormatWriterOptions::SampleFormat sampleFormat)
+    {
+        static_assert (std::is_same_v<SampleType, int> || std::is_same_v<SampleType, double>,
+                       "This function only supports int and double types");
+
+        TemporaryFile tempFile (".wav");
+        const auto file = tempFile.getFile();
+
+        WavAudioFormat wavFormat;
+
+        {
+            std::unique_ptr<OutputStream> stream = file.createOutputStream();
+            auto writer = wavFormat.createWriterFor (stream,
+                                                     AudioFormatWriterOptions{}.withSampleRate (48000.0)
+                                                                               .withNumChannels (1)
+                                                                               .withBitsPerSample (bitsPerSample)
+                                                                               .withSampleFormat (sampleFormat));
+            expect (writer != nullptr);
+
+            if (writer == nullptr)
+                return;
+
+            const SampleType* channels[] { dataIn.data() };
+            ConstChannelsSlice source (Span<const SampleType* const> (channels, 1), (int64) dataIn.size());
+            expect (writer->writeSampleData (source));
+        }
+
+        StringPairArray newMetadata;
+        newMetadata.set (WavAudioFormat::riffInfoTitle, "title");
+        expect (wavFormat.replaceMetadataInFile (file, newMetadata));
+
+        auto reader = rawToUniquePtr (wavFormat.createReaderFor (file.createInputStream().release(), true));
+        expect (reader != nullptr);
+
+        if (reader == nullptr)
+            return;
+
+        expect ((int) reader->bitsPerSample == bitsPerSample);
+        expect (reader->usesFloatingPointData == (sampleFormat == AudioFormatWriterOptions::SampleFormat::floatingPoint));
+        expect (reader->metadataValues.getValue (WavAudioFormat::riffInfoTitle, "") == "title");
+        expect ((size_t) reader->lengthInSamples == dataIn.size());
+
+        std::vector<SampleType> dataOut ((size_t) reader->lengthInSamples);
+        SampleType* const outPtr = dataOut.data();
+        reader->read (&outPtr, 1, 0, (int) dataOut.size(), false);
+
+        expect (dataIn == dataOut);
+    }
+
+    template <typename SampleType>
     struct WavFormatWriterTestData
     {
-        WavFormatWriterTestData (const int** ptr,
+        static_assert (detail::isSupportedSampleType<SampleType>,
+                      "WavFormatWriterTestData only supports int, float and double types");
+
+        WavFormatWriterTestData (const SampleType** ptr,
                                  size_t numSamples,
-                                 AudioFormatWriterOptions::SampleFormat sampleFormat)
+                                 AudioFormatWriterOptions::SampleFormat sampleFormat,
+                                 int bitsPerSample = std::is_same_v<SampleType, double> ? 64 : 32)
         {
             const auto writerOptions = AudioFormatWriterOptions{}.withSampleRate (48000.0)
                                                                  .withNumChannels (1)
-                                                                 .withBitsPerSample (32)
+                                                                 .withBitsPerSample (bitsPerSample)
                                                                  .withSampleFormat (sampleFormat);
 
             WavAudioFormat format;
@@ -2469,7 +2970,8 @@ private:
                 std::unique_ptr<OutputStream> stream = std::make_unique<MemoryOutputStream> (block, false);
                 auto writer = format.createWriterFor (stream, writerOptions);
 
-                writer->write (ptr, (int) numSamples);
+                ConstChannelsSlice source (Span<const SampleType* const> (ptr, 1), (int64) numSamples);
+                writer->writeSampleData (source);
             }
 
             reader = rawToUniquePtr (format.createReaderFor (new MemoryInputStream (block, false), true));
@@ -2483,6 +2985,14 @@ private:
     private:
         MemoryBlock block;
         std::unique_ptr<AudioFormatReader> reader;
+    };
+
+    // Reads from a block without reporting its length, as a network stream might
+    struct UnknownLengthInputStream final : public MemoryInputStream
+    {
+        explicit UnknownLengthInputStream (const MemoryBlock& mb) : MemoryInputStream (mb, true) {}
+
+        int64 getTotalLength() override { return -1; }
     };
 
     MemoryBlock writeToBlock (WavAudioFormat& format, const StringMap& meta)
@@ -2508,26 +3018,34 @@ private:
         return mb;
     }
 
-    /*  Creates a minimal 8-bit mono PCM wav file. The declared length of the data chunk may
-        differ from the number of data bytes actually written, in order to simulate malformed files.
+    /*  Creates a minimal PCM wav file. The declared length of the data chunk may differ from
+        the number of data bytes actually written, in order to simulate malformed files.
     */
-    static MemoryBlock createPcm8Wav (uint32 declaredDataLength,
-                                      const std::vector<uint8>& dataBytes,
-                                      const std::function<void (OutputStream&)>& appendTrailingChunks = nullptr)
+    static MemoryBlock createPcmWav (uint16 numChannels,
+                                     uint16 bitsPerSample,
+                                     uint32 declaredDataLength,
+                                     const std::vector<uint8>& dataBytes,
+                                     const std::function<void (OutputStream&)>& appendTrailingChunks = nullptr)
     {
         using namespace WavFileHelpers;
+
+        constexpr int sampleRate = 44100;
+        const auto bytesPerFrame = numChannels * bitsPerSample / 8;
+
+        // The block-align field is 16 bits wide, so this helper can't describe a wider frame
+        jassert (bytesPerFrame <= std::numeric_limits<uint16>::max());
 
         MemoryOutputStream body;
         body.writeInt (chunkName ("WAVE"));
 
         body.writeInt (chunkName ("fmt "));
         body.writeInt (16);
-        body.writeShort (1);        // WAVE_FORMAT_PCM
-        body.writeShort (1);        // channels
-        body.writeInt (44100);      // sample rate
-        body.writeInt (44100);      // bytes per second
-        body.writeShort (1);        // block align
-        body.writeShort (8);        // bits per sample
+        body.writeShort (1);                            // WAVE_FORMAT_PCM
+        body.writeShort ((short) numChannels);
+        body.writeInt (sampleRate);
+        body.writeInt (sampleRate * bytesPerFrame);     // bytes per second
+        body.writeShort ((short) bytesPerFrame);        // block align
+        body.writeShort ((short) bitsPerSample);
 
         body.writeInt (chunkName ("data"));
         body.writeInt ((int) declaredDataLength);
@@ -2543,9 +3061,42 @@ private:
         return out.getMemoryBlock();
     }
 
+    static MemoryBlock createPcm8Wav (uint32 declaredDataLength,
+                                      const std::vector<uint8>& dataBytes,
+                                      const std::function<void (OutputStream&)>& appendTrailingChunks = nullptr)
+    {
+        return createPcmWav (1, 8, declaredDataLength, dataBytes, appendTrailingChunks);
+    }
+
     static std::unique_ptr<AudioFormatReader> createReader (const MemoryBlock& mb)
     {
         return rawToUniquePtr (WavAudioFormat().createReaderFor (new MemoryInputStream (mb, true), true));
+    }
+
+    static std::unique_ptr<AudioFormatWriter> createWriter (int numChannels, int bitsPerSample, double sampleRate = 44100.0)
+    {
+        std::unique_ptr<OutputStream> stream = std::make_unique<MemoryOutputStream>();
+
+        return WavAudioFormat().createWriterFor (stream, AudioFormatWriterOptions{}.withSampleRate (sampleRate)
+                                                                                   .withNumChannels (numChannels)
+                                                                                   .withBitsPerSample (bitsPerSample));
+    }
+
+    // Interleaved 8-bit sample data in which each sample identifies its channel and frame.
+    static std::vector<uint8> createInterleavedPattern (int numChannels, int numFrames)
+    {
+        std::vector<uint8> bytes;
+
+        for (int frame = 0; frame < numFrames; ++frame)
+            for (int channel = 0; channel < numChannels; ++channel)
+                bytes.push_back ((uint8) (channel + frame));
+
+        return bytes;
+    }
+
+    static float expectedUnsigned8BitSample (int channel, int frame)
+    {
+        return (float) ((uint8) (channel + frame) - 128) / 128.0f;
     }
 
     StringPairArray getMetadataAfterReading (WavAudioFormat& format, const MemoryBlock& mb)

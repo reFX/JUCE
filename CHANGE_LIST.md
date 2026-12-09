@@ -3,6 +3,74 @@
 This file lists the more notable headline features. For more detailed info
 about changes and bugfixes please see the git log and BREAKING_CHANGES.md.
 
+## Version 9.0.7
+
+  - Added protection against malformed GIF and SVG images
+  - Added protection against malformed FLAC, MP3, Vorbis, Opus and CAF files
+  - Added protection against invalid input from VST2, VST3, AU and LV2 hosts
+  - Added protection against invalid data from VST2, VST3 and LV2 plug-ins
+  - Added protection against ZipFile entries written through symbolic links
+  - Restricted the image files that an SVG document can load
+  - Fixed overflows when handling very large strings, arrays and buffers
+  - Fixed hangs and out-of-bounds reads when drawing dashed lines
+  - Fixed file URLs created from UNC paths
+  - Fixed some Direct2D graphics device removal issues
+  - Fixed the handling of Windows OpenGL DPI changes
+  - Fixed AU plug-ins notifying hosts of non-parameter state changes
+
+## Version 9.0.6
+
+  - Updated the bundled AAX SDK to 2.10
+  - Added support for the AAX dynamic scale factor API
+  - Changed DropShadower to use a single window behind its owner
+  - Improved PopupMenu and TreeView accessibility
+  - Fixed File handling of UNC shares and drive-relative Windows paths
+  - Fixed multiple Android font loading and IME issues
+  - Fixed some macOS child window and popup menu ordering issues
+  - Fixed some Windows always-on-top window and plug-in scaling issues
+  - Fixed input-only WASAPI devices receiving no input
+  - Fixed a potential CoreMIDI use after free in plug-ins
+  - Added a custom include path option for the LADSPA host
+
+## Version 9.0.5
+
+  - Fixed some layout issues on the iPhone Duo
+  - Added support for native child windows
+  - Added button roles and explicit primary actions to NativeMessageBox
+  - Added protection against malformed ZIP, XML, JSON, ValueTree and OSC input
+  - Added protection against malformed PNG, GIF, WAV and AIFF files
+  - Updated HarfBuzz to 15.0.0
+  - Improved compatibility with Xcode 27 and iOS 26
+  - Fixed multiple Direct2D rendering issues
+  - Fixed multiple JavascriptEngine crashes
+  - Fixed some VST3 hosting scaling issues
+  - Fixed some WinMM MIDI device issues
+  - Fixed some X11 windowing issues
+  - Updated the Projucer's default Android Gradle and Java versions
+
+## Version 9.0.4
+
+  - Added a MIDI device disconnection listener API
+  - Fixed multiple Windows MIDI device disconnection issues
+  - Fixed several MessageManagerLock issues
+  - Fixed Windows window placement when the display scale changes
+  - Fixed multiple Linux windowing and system tray issues
+  - Fixed some LV2 hosting issues
+  - Fixed XmlElement whitespace handling
+  - Added a NEEDS_OPENGL_ES CMake option for Linux
+  - Added protection against malformed String input
+
+## Version 9.0.3
+
+  - Added support for reading and writing Opus files
+  - Added support for WebP image files
+  - Updated Windows MIDI Services support to the in-box preview 7 API
+  - Fixed multiple Linux ALSA sample rate and channel issues
+  - Fixed Windows window placement and focus issues
+  - Fixed cancelling blocking network requests on macOS
+  - Fixed some OpenGLFrameBuffer issues
+  - Allowed recursive scanning for LV2 plug-ins
+
 ## Version 9.0.2
 
   - Enabled MP3AudioFormat by default

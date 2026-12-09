@@ -138,7 +138,8 @@ void TooltipWindow::displayTipInternal (Point<int> screenPos, const String& tip,
                 peerFlags |= ComponentPeer::windowHasDropShadow;
             }
 
-            addToDesktop ( peerFlags );
+            addToDesktop (DesktopWindowOptions().withStyleFlags (peerFlags)
+                                                .withAssociatedComponent (lastComponentUnderMouse.getComponent()));
         }
 
        #if JUCE_DEBUG

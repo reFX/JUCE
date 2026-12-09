@@ -134,17 +134,48 @@ static int64 findCentralDirectoryFileHeader (InputStream& input, int& numEntries
     return 0;
 }
 
-static bool hasSymbolicPart (const File& root, const File& f)
+// A file that couldn't be resolved isn't known to be anywhere
+static bool isSameOrChildOf (const File& resolvedFile, const File& resolvedRoot)
 {
-    jassert (root == f || f.isAChildOf (root));
+    return resolvedFile != File() && (resolvedFile == resolvedRoot || resolvedFile.isAChildOf (resolvedRoot));
+}
 
-    for (auto p = f; p != root; p = p.getParentDirectory())
+static bool symbolicLinkStaysInside (const File& resolvedRoot, const File& resolvedParent, const String& target)
+{
+    if (resolvedParent == File() || target.isEmpty() || File::isAbsolutePath (target))
+        return false;
+
+    // A ".." is only accepted if it does not follow a named component, which another entry could
+    // have made a symbolic link
+    auto seenNamedComponent = false;
+
+    for (const auto& component : StringArray::fromTokens (target, File::getSeparatorString(), {}))
     {
-        if (p.isSymbolicLink())
-            return true;
+        if (component == "..")
+        {
+            if (seenNamedComponent)
+                return false;
+        }
+        else if (component.isNotEmpty() && component != ".")
+        {
+            seenNamedComponent = true;
+        }
     }
 
-    return false;
+    // The parent has no symbolic links left in it, so a leading ".." leads to the directory above
+    return isSameOrChildOf (resolvedParent.getChildFile (target), resolvedRoot);
+}
+
+static Result copyEntryData (InputStream& in, OutputStream& out, int64 declaredSize, const String& entryPath)
+{
+    out.writeFromInputStream (in, declaredSize);
+
+    char extra = 0;
+
+    if (0 < in.read (&extra, 1))
+        return Result::fail ("Entry " + entryPath + " holds more data than the archive's central directory declares");
+
+    return Result::ok();
 }
 
 //==============================================================================
@@ -470,6 +501,13 @@ Result ZipFile::uncompressEntry (int index, const File& targetDirectory, Overwri
     if (! targetFile.isAChildOf (targetDirectory))
         return Result::fail ("Entry " + entryPath + " is outside the target directory");
 
+    // A symbolic link below the target directory could lead anywhere
+    const auto resolvedDirectory = targetDirectory.withSymbolicLinksResolved();
+    const auto resolvedParent = targetFile.getParentDirectory().withSymbolicLinksResolved();
+
+    if (followSymlinks == FollowSymlinks::no && ! isSameOrChildOf (resolvedParent, resolvedDirectory))
+        return Result::fail ("Parent directory leads outside the target directory for target file: " + targetFile.getFullPathName());
+
     if (entryPath.endsWithChar ('/') || entryPath.endsWithChar ('\\'))
         return targetFile.createDirectory(); // (entry is a directory, not a file)
 
@@ -478,7 +516,9 @@ Result ZipFile::uncompressEntry (int index, const File& targetDirectory, Overwri
     if (in == nullptr)
         return Result::fail ("Failed to open the zip file for reading");
 
-    if (targetFile.exists())
+    // A symbolic link that points at nothing doesn't count as existing, but writing to it would
+    // create the file that it points at
+    if (targetFile.exists() || targetFile.isSymbolicLink())
     {
         if (overwriteFiles == OverwriteFiles::no)
             return Result::ok();
@@ -487,28 +527,45 @@ Result ZipFile::uncompressEntry (int index, const File& targetDirectory, Overwri
             return Result::fail ("Failed to write to target file: " + targetFile.getFullPathName());
     }
 
-    if (followSymlinks == FollowSymlinks::no && hasSymbolicPart (targetDirectory, targetFile.getParentDirectory()))
-        return Result::fail ("Parent directory leads through symlink for target file: " + targetFile.getFullPathName());
-
     if (! targetFile.getParentDirectory().createDirectory())
         return Result::fail ("Failed to create target folder: " + targetFile.getParentDirectory().getFullPathName());
 
     if (zei->entry.isSymbolicLink)
     {
-        String originalFilePath (in->readEntireStreamAsString()
-                                    .replaceCharacter (L'/', File::getSeparatorChar()));
+        MemoryOutputStream linkText;
 
-        if (! File::createSymbolicLink (targetFile, originalFilePath, true))
-            return Result::fail ("Failed to create symbolic link: " + originalFilePath);
+        if (const auto result = copyEntryData (*in, linkText, zei->entry.uncompressedSize, entryPath); result.failed())
+            return result;
+
+        const auto linkTarget = linkText.toString().replaceCharacter (L'/', File::getSeparatorChar());
+
+        if (! symbolicLinkStaysInside (resolvedDirectory, resolvedParent, linkTarget))
+            return Result::fail ("Symbolic link " + entryPath + " points outside the target directory");
+
+        if (! File::createSymbolicLink (targetFile, linkTarget, true))
+            return Result::fail ("Failed to create symbolic link: " + linkTarget);
     }
     else
     {
-        FileOutputStream out (targetFile);
+        const auto writeResult = std::invoke ([&]
+        {
+            FileOutputStream out (targetFile);
 
-        if (out.failedToOpen())
-            return Result::fail ("Failed to write to target file: " + targetFile.getFullPathName());
+            if (out.failedToOpen())
+                return Result::fail ("Failed to write to target file: " + targetFile.getFullPathName());
 
-        out << *in;
+            if (const auto result = copyEntryData (*in, out, zei->entry.uncompressedSize, entryPath); result.failed())
+                return result;
+
+            out.flush();
+            return out.getStatus();
+        });
+
+        if (writeResult.failed())
+        {
+            targetFile.deleteFile();
+            return writeResult;
+        }
     }
 
     targetFile.setCreationTime (zei->entry.fileTime);
@@ -795,23 +852,201 @@ struct ZIPTests final : public UnitTest
     void runTest() override
     {
         beginTest ("ZIP");
-
-        StringArray entryNames { "first", "second", "third" };
-        auto data = createZipMemoryBlock (entryNames);
-        MemoryInputStream mi (data, false);
-        ZipFile zip (mi);
-
-        expectEquals (zip.getNumEntries(), entryNames.size());
-
-        for (auto& entryName : entryNames)
         {
-            auto* entry = zip.getEntry (entryName);
-            std::unique_ptr<InputStream> input (zip.createStreamForEntry (*entry));
-            expectEquals (input->readEntireStreamAsString(), entryName);
+            StringArray entryNames { "first", "second", "third" };
+            auto data = createZipMemoryBlock (entryNames);
+            MemoryInputStream mi (data, false);
+            ZipFile zip (mi);
+
+            expectEquals (zip.getNumEntries(), entryNames.size());
+
+            for (auto& entryName : entryNames)
+            {
+                auto* entry = zip.getEntry (entryName);
+                std::unique_ptr<InputStream> input (zip.createStreamForEntry (*entry));
+                expectEquals (input->readEntireStreamAsString(), entryName);
+            }
         }
 
         beginTest ("ZipSlip");
         runZipSlipTest();
+
+       #if JUCE_MAC || JUCE_LINUX || JUCE_BSD
+        beginTest ("Symbolic links");
+        {
+            TemporaryFile sourceDir, targetDir;
+            const auto source = sourceDir.getFile();
+            const auto target = targetDir.getFile();
+            expect (source.getChildFile ("sub").createDirectory());
+            expect (target.createDirectory());
+
+            struct TestCase
+            {
+                const char* linkPath;
+                const char* linkTarget;
+                bool shouldBeCreated;
+            };
+
+            // The builder only stores a link as a link if its target exists, so these all point at directories.
+            const TestCase testCases[] = { { "sibling",         "sub",    true  },
+                                           { "sub/up",          "..",     true  },
+                                           { "sub/upAndDown",   "../sub", true  },
+                                           { "escape",          "..",     false },
+                                           { "sub/escape",      "../..",  false },
+                                           { "absolute",        "/",      false },
+                                           { "throughNamed",    "sub/..", false },
+                                           { "toRoot",          ".",      true  },
+                                           { "toRoot/x",        "..",     false } };
+
+            ZipFile::Builder builder;
+
+            for (const auto& tc : testCases)
+            {
+                const auto link = source.getChildFile (tc.linkPath);
+                expect (File::createSymbolicLink (link, tc.linkTarget, false));
+                builder.addFile (link, 0, tc.linkPath);
+            }
+
+            MemoryBlock data;
+            MemoryOutputStream mo (data, false);
+            expect (builder.writeToStream (mo, nullptr));
+
+            MemoryInputStream mi (data, false);
+            ZipFile zip (mi);
+            expectEquals (zip.getNumEntries(), (int) std::size (testCases));
+
+            for (const auto& tc : testCases)
+            {
+                const auto index = zip.getIndexOfFileName (tc.linkPath);
+                expect (0 <= index);
+                expect (zip.getEntry (index)->isSymbolicLink);
+
+                const auto result = zip.uncompressEntry (index, target);
+                expect (result.wasOk() == tc.shouldBeCreated,
+                        String (tc.linkPath) + " was unexpectedly " + (result.wasOk() ? "OK" : "not OK"));
+                expect (target.getChildFile (tc.linkPath).isSymbolicLink() == tc.shouldBeCreated);
+            }
+
+            // When links are followed, the parent of "toRoot/x" is the link "toRoot", so the ".." in its
+            // target would leave the target directory even though it resolves lexically to the root.
+            TemporaryFile followingDir;
+            const auto following = followingDir.getFile();
+            expect (following.createDirectory());
+
+            const auto uncompressFollowingLinks = [&] (const char* linkPath)
+            {
+                return zip.uncompressEntry (zip.getIndexOfFileName (linkPath), following,
+                                            ZipFile::OverwriteFiles::yes, ZipFile::FollowSymlinks::yes);
+            };
+
+            expect (uncompressFollowingLinks ("toRoot").wasOk());
+            expect (uncompressFollowingLinks ("toRoot/x").failed());
+            expect (! following.getChildFile ("x").isSymbolicLink());
+
+            // A pre-existing link in the target directory must not cause the file it points at to be
+            // deleted when an ordinary entry would overwrite a file through it
+            TemporaryFile outsideDir, linkedDir;
+            const auto outside = outsideDir.getFile();
+            const auto linked = linkedDir.getFile();
+            expect (outside.createDirectory());
+            expect (linked.createDirectory());
+            expect (File::createSymbolicLink (linked.getChildFile ("link"), outside.getFullPathName(), false));
+
+            const auto victim = outside.getChildFile ("victim.txt");
+            const String victimContent ("victim");
+            expect (victim.replaceWithText (victimContent));
+
+            const auto victimData = createZipMemoryBlock ({ "link/" + victim.getFileName() });
+            MemoryInputStream victimStream (victimData, false);
+            ZipFile victimZip (victimStream);
+            expectEquals (victimZip.getNumEntries(), 1);
+            expect (victimZip.uncompressEntry (0, linked, ZipFile::OverwriteFiles::yes, ZipFile::FollowSymlinks::no).failed());
+            expectEquals (victim.loadFileAsString(), victimContent);
+
+            // Nor may a directory entry create a directory through the link, unless links are followed
+            const auto directory = outside.getChildFile ("directory");
+            const auto directoryData = createZipMemoryBlock ({ "link/" + directory.getFileName() + "/" });
+            MemoryInputStream directoryStream (directoryData, false);
+            ZipFile directoryZip (directoryStream);
+            expectEquals (directoryZip.getNumEntries(), 1);
+            expect (directoryZip.uncompressTo (linked).failed());
+            expect (! directory.exists());
+            expect (directoryZip.uncompressEntry (0, linked, ZipFile::OverwriteFiles::no, ZipFile::FollowSymlinks::yes).wasOk());
+            expect (directory.isDirectory());
+
+            // Nor may an entry create the file that a link points at, even when links are followed
+            const auto created = outside.getChildFile ("created.txt");
+            const auto dangling = linked.getChildFile ("dangling.txt");
+            expect (File::createSymbolicLink (dangling, created.getFullPathName(), false));
+
+            const auto danglingData = createZipMemoryBlock ({ dangling.getFileName() });
+            MemoryInputStream danglingStream (danglingData, false);
+            ZipFile danglingZip (danglingStream);
+            expectEquals (danglingZip.getNumEntries(), 1);
+            expect (danglingZip.uncompressEntry (0, linked, ZipFile::OverwriteFiles::no, ZipFile::FollowSymlinks::yes).wasOk());
+            expect (dangling.isSymbolicLink());
+            expect (danglingZip.uncompressEntry (0, linked, ZipFile::OverwriteFiles::yes, ZipFile::FollowSymlinks::yes).wasOk());
+            expect (dangling.existsAsFile() && ! dangling.isSymbolicLink());
+            expect (! created.exists());
+
+            expect (outside.deleteRecursively());
+            expect (linked.deleteRecursively());
+
+            expect (source.deleteRecursively());
+            expect (target.deleteRecursively());
+            expect (following.deleteRecursively());
+        }
+       #endif
+
+        beginTest ("Oversized entries");
+        {
+            const String content ("0123456789");
+
+            for (const auto compressionLevel : { 0, 9 })
+            {
+                for (const auto declaredSize : { (uint32) content.length(), (uint32) content.length() / 2 })
+                {
+                    ZipFile::Builder builder;
+                    builder.addEntry (std::make_unique<MemoryInputStream> (content.toRawUTF8(), content.getNumBytesAsUTF8(), true),
+                                      compressionLevel,
+                                      "entry",
+                                      Time::getCurrentTime());
+
+                    MemoryBlock data;
+                    MemoryOutputStream mo (data, false);
+                    expect (builder.writeToStream (mo, nullptr));
+                    mo.flush();
+
+                    // The end of central directory record holds the directory's offset, and the first
+                    // directory entry holds the uncompressed size that uncompressEntry() trusts.
+                    auto* bytes = static_cast<uint8*> (data.getData());
+                    auto* endOfCentralDirectory = bytes + data.getSize() - 22;
+                    expect (ByteOrder::littleEndianInt (endOfCentralDirectory) == 0x06054b50);
+                    auto* directoryEntry = bytes + ByteOrder::littleEndianInt (endOfCentralDirectory + 16);
+                    expect (ByteOrder::littleEndianInt (directoryEntry) == 0x02014b50);
+                    writeUnaligned (directoryEntry + 24, ByteOrder::swapIfBigEndian (declaredSize));
+
+                    MemoryInputStream mi (data, false);
+                    ZipFile zip (mi);
+                    expectEquals (zip.getNumEntries(), 1);
+                    expectEquals (zip.getEntry (0)->uncompressedSize, (int64) declaredSize);
+
+                    TemporaryFile tmpDir;
+                    expect (tmpDir.getFile().createDirectory());
+
+                    const auto sizeIsCorrect = declaredSize == (uint32) content.length();
+                    const auto extracted = tmpDir.getFile().getChildFile ("entry");
+                    expect (zip.uncompressEntry (0, tmpDir.getFile()).wasOk() == sizeIsCorrect,
+                            "compression level " + String (compressionLevel) + ", declared size " + String (declaredSize));
+                    expect (extracted.exists() == sizeIsCorrect);
+
+                    if (sizeIsCorrect)
+                        expectEquals (extracted.loadFileAsString(), content);
+
+                    expect (tmpDir.getFile().deleteRecursively());
+                }
+            }
+        }
     }
 };
 

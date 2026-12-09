@@ -96,6 +96,10 @@ namespace internal
     Most of these methods are designed for internal use by the String and CharPointer
     classes, but some of them may be useful to call directly.
 
+    On Windows, the methods that convert or classify a juce_wchar only know about
+    characters up to U+FFFF. A character above that has no upper or lower case, and is
+    never classed as whitespace, a digit, a letter or printable.
+
     @see String, CharPointer_UTF8, CharPointer_UTF16, CharPointer_UTF32
 
     @tags{Core}
@@ -604,32 +608,18 @@ public:
         // Must not be negative!
         jassert (maxChars >= 0);
 
-        using Char1 = typename CharPointerType1::CharType;
-        using Char2 = typename CharPointerType2::CharType;
-
-        if constexpr (std::is_same_v<Char1, char> && std::is_same_v<Char2, char>)
+        while (--maxChars >= 0)
         {
-            return std::strncmp (s1.getAddress(), s2.getAddress(), (size_t) maxChars);
-        }
-        else if constexpr (std::is_same_v<Char1, wchar_t> && std::is_same_v<Char2, wchar_t>)
-        {
-            return std::wcsncmp (s1.getAddress(), s2.getAddress(), (size_t) maxChars);
-        }
-        else
-        {
-            while (--maxChars >= 0)
-            {
-                auto c1 = s1.getAndAdvance();
+            auto c1 = s1.getAndAdvance();
 
-                if (auto diff = compare (c1, s2.getAndAdvance()))
-                    return diff;
+            if (auto diff = compare (c1, s2.getAndAdvance()))
+                return diff;
 
-                if (c1 == 0)
-                    break;
-            }
-
-            return 0;
+            if (c1 == 0)
+                break;
         }
+
+        return 0;
     }
 
     /** Compares two characters, using a case-independant match. */

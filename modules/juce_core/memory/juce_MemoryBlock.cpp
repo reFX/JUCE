@@ -86,7 +86,9 @@ MemoryBlock& MemoryBlock::operator= (const MemoryBlock& other)
     if (this != &other)
     {
         setSize (other.size, false);
-        memcpy (data, other.data, size);
+
+        if (size > 0)
+            memcpy (data, other.data, size);
     }
 
     return *this;
@@ -94,14 +96,14 @@ MemoryBlock& MemoryBlock::operator= (const MemoryBlock& other)
 
 MemoryBlock::MemoryBlock (MemoryBlock&& other) noexcept
     : data (std::move (other.data)),
-      size (other.size)
+      size (std::exchange (other.size, 0))
 {
 }
 
 MemoryBlock& MemoryBlock::operator= (MemoryBlock&& other) noexcept
 {
-    data = std::move (other.data);
-    size = other.size;
+    MemoryBlock tmp { std::move (other) };
+    swapWith (tmp);
     return *this;
 }
 
@@ -118,8 +120,18 @@ bool MemoryBlock::operator!= (const MemoryBlock& other) const noexcept
 
 bool MemoryBlock::matches (const void* dataToCompare, size_t dataSize) const noexcept
 {
-    return size == dataSize
-            && memcmp (data, dataToCompare, size) == 0;
+    jassert (dataToCompare != nullptr || dataSize == 0);
+
+    if (size != dataSize)
+        return false;
+
+    if (size == 0)
+        return true;
+
+    if (dataToCompare == nullptr)
+        return false;
+
+    return memcmp (data, dataToCompare, size) == 0;
 }
 
 //==============================================================================
@@ -172,7 +184,8 @@ void MemoryBlock::swapWith (MemoryBlock& other) noexcept
 //==============================================================================
 void MemoryBlock::fillWith (uint8 value) noexcept
 {
-    memset (data, (int) value, size);
+    if (data != nullptr)
+        memset (data, (int) value, size);
 }
 
 void MemoryBlock::append (const void* srcData, size_t numBytes)
@@ -371,7 +384,7 @@ String MemoryBlock::toBase64Encoding() const
 
     String destString ((unsigned int) size); // store the length, followed by a '.', and then the data
     auto initialLen = destString.length();
-    destString.preallocateBytes ((size_t) initialLen * sizeof (String::CharPointerType::CharType) + 2 + numChars);
+    destString.preallocateBytes (((size_t) initialLen + 1 + numChars) * sizeof (String::CharPointerType::CharType));
 
     auto d = destString.getCharPointer();
     d += initialLen;
@@ -399,10 +412,22 @@ bool MemoryBlock::fromBase64Encoding (StringRef s)
         return false;
 
     auto numBytesNeeded = String (s.text, dot).getIntValue();
-
-    setSize ((size_t) numBytesNeeded, true);
-
     auto srcChars = dot + 1;
+
+    // Each character holds 6 bits, so the text can't describe more data than this
+    const auto maxNumBytes = (srcChars.length() * 6) / 8;
+
+    if (numBytesNeeded < 0)
+        return false;
+
+    // GCC 7 warns about a sign conversion if this cast is written inside the comparison below
+    const auto numBytes = (size_t) numBytesNeeded;
+
+    if (maxNumBytes < numBytes)
+        return false;
+
+    setSize (numBytes, true);
+
     size_t pos = 0;
 
     while (auto c = (int) srcChars.getAndAdvance())
@@ -418,5 +443,101 @@ bool MemoryBlock::fromBase64Encoding (StringRef s)
 
     return true;
 }
+
+//==============================================================================
+#if JUCE_UNIT_TESTS
+
+class MemoryBlockTest final : public UnitTest
+{
+public:
+    MemoryBlockTest()
+        : UnitTest ("MemoryBlock", UnitTestCategories::memory) {}
+
+    void runTest() final
+    {
+        testCase ("Empty blocks compare equal", [&]
+        {
+            const MemoryBlock a, b;
+
+            expect (a == b);
+            expect (! (a != b));
+            expect (a.matches (nullptr, 0));
+            expect (a.matches (b.getData(), b.getSize()));
+        });
+
+        testCase ("An empty block does not match a populated one", [&]
+        {
+            const MemoryBlock empty;
+            const MemoryBlock populated { "abc", 3 };
+
+            expect (empty != populated);
+            expect (populated != empty);
+            expect (! empty.matches (populated.getData(), populated.getSize()));
+            expect (! populated.matches (nullptr, 0));
+        });
+
+        testCase ("Blocks with matching contents compare equal", [&]
+        {
+            const MemoryBlock a { "abc", 3 };
+            const MemoryBlock b { "abc", 3 };
+            const MemoryBlock c { "abd", 3 };
+
+            expect (a == b);
+            expect (a != c);
+            expect (a.matches (b.getData(), b.getSize()));
+            expect (! a.matches (c.getData(), c.getSize()));
+        });
+
+        testCase ("Base64 encoding round-trips blocks of any size", [&]
+        {
+            const size_t sizes[] { 0, 1, 2, 3, 4, 100 };
+
+            for (const auto size : sizes)
+            {
+                MemoryBlock original { size };
+
+                for (size_t i = 0; i < size; ++i)
+                    original[i] = (char) (i * 37 + 1);
+
+                MemoryBlock decoded { "abc", 3 };
+
+                expect (decoded.fromBase64Encoding (original.toBase64Encoding()));
+                expect (decoded == original);
+            }
+        });
+
+        testCase ("Text appended to a Base64 encoding follows the whole encoding", [&]
+        {
+            const auto numBytes = 100;
+            const auto numSixBitGroups = (numBytes * 8 + 5) / 6;
+
+            // A group of six zero bits is written as '.'
+            const MemoryBlock zeros { (size_t) numBytes, true };
+            const auto expected = String (numBytes) + "." + String::repeatedString (".", numSixBitGroups);
+
+            expectEquals (zeros.toBase64Encoding(), expected);
+            expectEquals (zeros.toBase64Encoding() + "!", expected + "!");
+        });
+
+        testCase ("fromBase64Encoding rejects a size that the text can't hold", [&]
+        {
+            const MemoryBlock original { "abc", 3 };
+            auto block = original;
+
+            for (const auto* text : { "-1.AAAA", "4.AAAA", "1500000000.AAAA", "1." })
+            {
+                expect (! block.fromBase64Encoding (text));
+                expect (block == original);
+            }
+
+            expect (block.fromBase64Encoding ("3.AAAA"));
+            expect (block.getSize() == 3);
+        });
+    }
+};
+
+static MemoryBlockTest memoryBlockTest;
+
+#endif
 
 } // namespace juce

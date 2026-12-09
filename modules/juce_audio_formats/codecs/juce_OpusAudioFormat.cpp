@@ -165,8 +165,11 @@ public:
                 addMetadataItem (tags, "TRACKNUMBER", OpusAudioFormat::id3trackNumber);
             }
 
+            for (int link = 0, numLinks = op_link_count (opusFile.get()); link < numLinks; ++link)
+                maxNumChannelsInAnyLink = jmax (maxNumChannelsInAnyLink, op_channel_count (opusFile.get(), link));
+
             reservoir.setSize ((int) numChannels, (int) jmin (lengthInSamples, (int64) 4096));
-            interleaved.malloc (reservoir.getNumSamples() * (int) numChannels);
+            interleaved.malloc (reservoir.getNumSamples() * maxNumChannelsInAnyLink);
         }
     }
 
@@ -182,21 +185,16 @@ public:
     }
 
     //==============================================================================
-    bool readSamples (int* const* destSamples, int numDestChannels, int startOffsetInDestBuffer,
-                      int64 startSampleInFile, int numSamples) override
+    bool readSampleData (ChannelsSlice& destChannels, int64 startSampleInFile) override
     {
         const auto getBufferedRange = [this] { return bufferedRange; };
 
-        const auto readFromReservoir = [this, &destSamples, &numDestChannels, &startOffsetInDestBuffer, &startSampleInFile] (const Range<int64> rangeToRead)
+        const auto readFromReservoir = [this, &destChannels] (const Range<int64> rangeToRead)
         {
-            const auto bufferIndices = rangeToRead - bufferedRange.getStart();
-            const auto writePos = (int64) startOffsetInDestBuffer + (rangeToRead.getStart() - startSampleInFile);
-
-            for (int i = jmin (numDestChannels, reservoir.getNumChannels()); --i >= 0;)
-                if (destSamples[i] != nullptr)
-                    memcpy (destSamples[i] + writePos,
-                            reservoir.getReadPointer (i) + bufferIndices.getStart(),
-                            (size_t) bufferIndices.getLength() * sizeof (float));
+            destChannels.writeSamplesFrom (ConstChannelsSlice { Span<const float* const> (reservoir.getArrayOfReadPointers(), (size_t) reservoir.getNumChannels()),
+                                                                reservoir.getNumSamples() }
+                .advanced (rangeToRead.getStart() - bufferedRange.getStart())
+                .withClampedLengthInFrames (rangeToRead.getLength()));
         };
 
         const auto fillReservoir = [this] (int64 requestedStart)
@@ -212,42 +210,53 @@ public:
 
             while (numToRead > 0)
             {
+                // Each link of a chained stream has its own channel count. The next samples normally
+                // come from the current link, but a link with more channels may follow it, and that
+                // needs room for at least one sample of each of its channels.
+                const auto numChannelsInCurrentLink = jmin (maxNumChannelsInAnyLink, op_channel_count (opusFile.get(), -1));
+                int link = 0;
                 const auto samps = op_read_float (opusFile.get(),
                                                   interleaved,
-                                                  numToRead * (int) numChannels,
-                                                  nullptr);
+                                                  jmax (numToRead * numChannelsInCurrentLink, maxNumChannelsInAnyLink),
+                                                  &link);
                 if (samps <= 0)
                     break;
 
-                jassert (samps <= numToRead);
+                // More samples than there is room for may be supplied, by a link with fewer channels
+                // than the previous one, or because of the minimum size requested above. The surplus
+                // is dropped, and the next call to this function seeks back to it.
+                const auto numChannelsInLink = op_channel_count (opusFile.get(), link);
+                const auto numRead = jmin (samps, numToRead);
 
                 for (int i = jmin ((int) numChannels, reservoir.getNumChannels()); --i >= 0;)
                 {
-                    auto* dst = reservoir.getWritePointer (i, offset);
                     const auto opusChannelIndex = channelMapping.getOpusChannelIndex (i);
 
-                    for (int j = 0; j < samps; ++j)
-                        dst[j] = interleaved[j * (int) numChannels + opusChannelIndex];
+                    if (opusChannelIndex < numChannelsInLink)
+                    {
+                        auto* dst = reservoir.getWritePointer (i, offset);
+
+                        for (int j = 0; j < numRead; ++j)
+                            dst[j] = interleaved[j * numChannelsInLink + opusChannelIndex];
+                    }
+                    else
+                    {
+                        reservoir.clear (i, offset, numRead);
+                    }
                 }
 
-                numToRead -= samps;
-                offset += samps;
+                numToRead -= numRead;
+                offset += numRead;
             }
 
             if (numToRead > 0)
                 reservoir.clear (offset, numToRead);
         };
 
-        const auto remainingSamples = Reservoir::doBufferedRead (Range<int64> { startSampleInFile, startSampleInFile + numSamples },
-                                                                 getBufferedRange,
-                                                                 readFromReservoir,
-                                                                 fillReservoir);
-
-        if (! remainingSamples.isEmpty())
-            for (int i = numDestChannels; --i >= 0;)
-                if (destSamples[i] != nullptr)
-                    zeromem (destSamples[i] + startOffsetInDestBuffer + (remainingSamples.getStart() - startSampleInFile),
-                             (size_t) remainingSamples.getLength() * sizeof (int));
+        Reservoir::doBufferedRead (Range<int64> { startSampleInFile, startSampleInFile + destChannels.getNumFramesRemaining() },
+                                   getBufferedRange,
+                                   readFromReservoir,
+                                   fillReservoir);
 
         return true;
     }
@@ -281,6 +290,7 @@ private:
     AudioBuffer<float> reservoir;
     HeapBlock<float> interleaved;
     Range<int64> bufferedRange;
+    int maxNumChannelsInAnyLink = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OpusReader)
 };
@@ -348,57 +358,37 @@ public:
     }
 
     //==============================================================================
-    bool write (const int** samplesToWrite, int numSamples) override
+    bool writeSampleData (ConstChannelsSlice& source) override
     {
+        const auto numSamples = (int) source.getNumFramesRemaining();
+
         if (numSamples <= 0)
             return true;
 
         interleaved.ensureSize ((size_t) numSamples * numChannels * sizeof (float));
         auto* dst = static_cast<float*> (interleaved.getData());
 
-        // samplesToWrite is a null terminated array and may contain fewer channels than numChannels.
-        // Since the Opus channel ordering is different from JUCE's, this means we may have to use
-        // a scratch buffer to bridge over this gap.
-        const auto numAvailableJuceChannels = std::invoke ([&]
+        // The Opus channel ordering is different from JUCE's, so the source channel pointers
+        // are rearranged into Opus order, and the samples are interleaved from a slice
+        // wrapping the rearranged pointers. Channels missing from the source stay null and
+        // are written as silence.
+        source.visitSampleChannels ([&] (auto channels)
         {
-            for (int i = 0; i < (int) numChannels; ++i)
+            using Pointer = std::remove_const_t<std::remove_reference_t<decltype (channels[0])>>;
+            std::vector channelsInOpusOrder ((size_t) numChannels, Pointer{});
+
+            for (size_t juceChannel = 0, end = jmin ((size_t) numChannels, channels.size()); juceChannel < end; ++juceChannel)
             {
-                if (*(samplesToWrite + i) == nullptr)
-                    return i;
+                const auto* channel = channels[juceChannel];
+                const auto opusChannel = (size_t) channelMapping.getOpusChannelIndex ((int) juceChannel);
+                channelsInOpusOrder[opusChannel] = channel != nullptr ? channel + source.getOffset() : nullptr;
             }
 
-            return (int) numChannels;
+            ConstChannelsSlice reordered { channelsInOpusOrder, numSamples };
+            reordered.readInterleavedSamplesInto<AudioData::Float32, AudioData::NativeEndian> (dst, (int) numChannels, numSamples);
         });
 
-        const auto numAvailableOpusChannels = std::invoke ([&]
-        {
-            int maxOpusChannelIndex = -1;
-
-            for (int juceChannel = 0; juceChannel < numAvailableJuceChannels; ++juceChannel)
-                maxOpusChannelIndex = std::max (maxOpusChannelIndex, channelMapping.getOpusChannelIndex (juceChannel));
-
-            return maxOpusChannelIndex + 1;
-        });
-
-        const auto useScratchBuffer = numAvailableOpusChannels > numAvailableJuceChannels;
-
-        if (useScratchBuffer && (int) scratchBuffer.size() < numSamples)
-            scratchBuffer.resize ((size_t) numSamples);
-
-        std::vector<const int*> channelsInOpusOrder ((size_t) (numAvailableOpusChannels + 1));
-
-        for (int opusChannel = 0; opusChannel < numAvailableOpusChannels; ++opusChannel)
-        {
-            const auto juceChannel = channelMapping.getJuceChannelIndex (opusChannel);
-            channelsInOpusOrder[(size_t) opusChannel] = juceChannel < numAvailableJuceChannels ? *(samplesToWrite + juceChannel)
-                                                                                               : scratchBuffer.data();
-        }
-
-        WriteHelper<AudioData::Float32, AudioData::Int32, AudioData::NativeEndian>::write (dst,
-                                                                                           (int) numChannels,
-                                                                                           channelsInOpusOrder.data(),
-                                                                                           numSamples);
-
+        source.skip (numSamples);
         return ope_encoder_write_float (encoder.get(), dst, numSamples) == OPE_OK;
     }
 
@@ -422,7 +412,6 @@ private:
     }
 
     OpusChannelMapping channelMapping;
-    std::vector<int> scratchBuffer;
     Encoder encoder;
     MemoryBlock interleaved;
 
@@ -499,7 +488,7 @@ struct OpusAudioFormatTests final : public UnitTest
         const auto stereo = roundTrip (format, 2, 48000);
 
         beginTest ("Mono round trip");
-        roundTrip (format, 1, 48000);
+        const auto mono = roundTrip (format, 1, 48000);
 
         for (const auto numChannels : { 3, 4, 5, 6, 8 })
         {
@@ -589,6 +578,46 @@ struct OpusAudioFormatTests final : public UnitTest
 
             std::unique_ptr<AudioFormatReader> reader { manager.createReaderFor (std::make_unique<MemoryInputStream> (stereo, false)) };
             expect (reader != nullptr);
+        }
+
+        beginTest ("Channels that a link of a chained stream lacks are silent");
+        {
+            constexpr int rate = 48000;
+
+            for (const auto& numChannelsInLinks : { std::array { 2, 1 }, std::array { 1, 2 } })
+            {
+                MemoryBlock chained;
+
+                for (const auto numChannelsInLink : numChannelsInLinks)
+                {
+                    const auto& encodedLink = numChannelsInLink == 1 ? mono : stereo;
+                    chained.append (encodedLink.getData(), encodedLink.getSize());
+                }
+
+                std::unique_ptr<AudioFormatReader> reader (format.createReaderFor (new MemoryInputStream (chained, false), true));
+                expect (reader != nullptr);
+
+                if (reader == nullptr)
+                    continue;
+
+                const auto numChannels = numChannelsInLinks[0];
+                expectEquals ((int) reader->numChannels, numChannels);
+
+                // The mono and stereo streams hold the same number of samples
+                const auto numSamples = (int) reader->lengthInSamples;
+                const auto numSamplesPerLink = numSamples / (int) std::size (numChannelsInLinks);
+                AudioBuffer<float> decoded { numChannels, numSamples };
+                expect (reader->read (&decoded, 0, numSamples, 0, true, true));
+
+                for (const auto [link, numChannelsInLink] : enumerate (numChannelsInLinks, int{}))
+                {
+                    const AudioBuffer<float> actual { decoded.getArrayOfWritePointers(), numChannels, link * numSamplesPerLink, numSamplesPerLink };
+                    const auto reference = makeSines (numChannels, numSamplesPerLink, rate, jmin (numChannels, numChannelsInLink));
+
+                    // Skip the codec's convergence at the start of each link and the tail at its end
+                    expectChannelsMatch (reference, actual, rate / 4, numSamplesPerLink - rate / 4);
+                }
+            }
         }
     }
 

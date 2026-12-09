@@ -70,63 +70,104 @@ AudioFormatWriter::~AudioFormatWriter()
     delete output;
 }
 
-static void convertFloatsToInts (int* dest, const float* src, int numSamples) noexcept
+bool AudioFormatWriter::writeSampleData (ConstChannelsSlice& source)
 {
-    while (--numSamples >= 0)
+    // Subclasses must override either writeSampleData() or the deprecated write()
+    if (isInsideDefaultWriteSampleData)
     {
-        const double samp = *src++;
-
-        if (samp <= -1.0)
-            *dest = std::numeric_limits<int>::min();
-        else if (samp >= 1.0)
-            *dest = std::numeric_limits<int>::max();
-        else
-            *dest = roundToInt (std::numeric_limits<int>::max() * samp);
-
-        ++dest;
+        jassertfalse;
+        return false;
     }
+
+    const ScopedValueSetter<bool> scope (isInsideDefaultWriteSampleData, true);
+
+    constexpr int bufferSize = 4096;
+    const auto numSourceChannels = source.getNumChannels();
+
+    legacyWriteBuffer.resize ((size_t) bufferSize * numSourceChannels);
+    legacyWriteChannels.resize (numSourceChannels + 1);
+    legacyWriteChannels.back() = nullptr;
+
+    for (size_t i = 0; i < numSourceChannels; ++i)
+        legacyWriteChannels[i] = legacyWriteBuffer.data() + (size_t) bufferSize * i;
+
+    while (source.getNumFramesRemaining() > 0)
+    {
+        const auto numThisTime = (int) jmin (source.getNumFramesRemaining(), (int64) bufferSize);
+
+        if (usesFloatingPointData)
+            source.readSamplesInto ({ Span<float* const> (reinterpret_cast<float* const*> (legacyWriteChannels.data()), numSourceChannels), numThisTime });
+        else
+            source.readSamplesInto ({ Span<int* const> (legacyWriteChannels.data(), numSourceChannels), numThisTime });
+
+        JUCE_BEGIN_IGNORE_DEPRECATION_WARNINGS
+        const auto ok = write (const_cast<const int**> (legacyWriteChannels.data()), numThisTime);
+        JUCE_END_IGNORE_DEPRECATION_WARNINGS
+
+        if (! ok)
+            return false;
+    }
+
+    return true;
 }
 
-bool AudioFormatWriter::writeFromAudioReader (AudioFormatReader& reader,
-                                              int64 startSample,
-                                              int64 numSamplesToRead)
+bool AudioFormatWriter::write (const int** samplesToWrite, int numSamples)
 {
-    const int bufferSize = 16384;
-    AudioBuffer<float> tempBuffer ((int) numChannels, bufferSize);
+    jassert (samplesToWrite != nullptr);
 
-    int* buffers[128] = { nullptr };
+    size_t numSourceChannels = 0;
 
-    for (int i = tempBuffer.getNumChannels(); --i >= 0;)
-        buffers[i] = reinterpret_cast<int*> (tempBuffer.getWritePointer (i, 0));
+    while (samplesToWrite[numSourceChannels] != nullptr)
+        ++numSourceChannels;
 
-    if (numSamplesToRead < 0)
-        numSamplesToRead = reader.lengthInSamples;
+    if (usesFloatingPointData)
+    {
+        ConstChannelsSlice source (Span<const float* const> (reinterpret_cast<const float* const*> (samplesToWrite), numSourceChannels),
+                                   jmax (0, numSamples));
+        return writeSampleData (source);
+    }
+
+    ConstChannelsSlice source (Span<const int* const> (samplesToWrite, numSourceChannels), jmax (0, numSamples));
+    return writeSampleData (source);
+}
+
+template <typename SampleType>
+static bool writeFromAudioReaderImpl (AudioFormatWriter& writer,
+                                      AudioFormatReader& reader,
+                                      int64 startSample,
+                                      int64 numSamplesToRead,
+                                      int numChannels)
+{
+    constexpr int preferredBufferSize = 16384;
+    constexpr int maxBufferedSamples = 1 << 20;
+    const auto bufferSize = jlimit (1, preferredBufferSize, maxBufferedSamples / jmax (1, numChannels));
+    const auto bufferSizePerChannel = (size_t) bufferSize;
+    const auto numChannelsToCopy = (size_t) numChannels;
+
+    std::vector<SampleType> tempBuffer (bufferSizePerChannel * numChannelsToCopy);
+    std::vector<SampleType*> channels (numChannelsToCopy);
+
+    for (auto [index, channel] : enumerate (channels, size_t{}))
+        channel = tempBuffer.data() + bufferSizePerChannel * index;
+
+    const auto read = [&] (int numToDo)
+    {
+        if constexpr (std::is_same_v<SampleType, float>)
+            return reader.read (channels.data(), numChannels, startSample, numToDo);
+        else
+            return reader.read (channels.data(), numChannels, startSample, numToDo, false);
+    };
 
     while (numSamplesToRead > 0)
     {
-        const int numToDo = (int) jmin (numSamplesToRead, (int64) bufferSize);
+        const auto numToDo = (int) jmin (numSamplesToRead, (int64) bufferSize);
 
-        if (! reader.read (buffers, (int) numChannels, startSample, numToDo, false))
+        if (! read (numToDo))
             return false;
 
-        if (reader.usesFloatingPointData != isFloatingPoint())
-        {
-            int** bufferChan = buffers;
+        ConstChannelsSlice source (Span<const SampleType* const> (channels.data(), channels.size()), numToDo);
 
-            while (*bufferChan != nullptr)
-            {
-                void* const b = *bufferChan++;
-
-                constexpr auto scaleFactor = 1.0f / static_cast<float> (0x7fffffff);
-
-                if (isFloatingPoint())
-                    FloatVectorOperations::convertFixedToFloat ((float*) b, (int*) b, scaleFactor, numToDo);
-                else
-                    convertFloatsToInts ((int*) b, (float*) b, numToDo);
-            }
-        }
-
-        if (! write (const_cast<const int**> (buffers), numToDo))
+        if (! writer.writeSampleData (source))
             return false;
 
         numSamplesToRead -= numToDo;
@@ -134,6 +175,27 @@ bool AudioFormatWriter::writeFromAudioReader (AudioFormatReader& reader,
     }
 
     return true;
+}
+
+bool AudioFormatWriter::writeFromAudioReader (AudioFormatReader& reader,
+                                              int64 startSample,
+                                              int64 numSamplesToRead)
+{
+    if (numSamplesToRead < 0)
+        numSamplesToRead = reader.lengthInSamples;
+
+    // numChannels is set by the writer subclass, so may hold a value that doesn't fit in an int
+    const auto numDestChannels = (int) jmin (numChannels, (unsigned int) std::numeric_limits<int>::max());
+
+    // The samples are read in the reader's native type, so that no precision is lost
+    // before they are converted to the format of this writer
+    if (! reader.usesFloatingPointData)
+        return writeFromAudioReaderImpl<int> (*this, reader, startSample, numSamplesToRead, numDestChannels);
+
+    if (reader.bitsPerSample > 32)
+        return writeFromAudioReaderImpl<double> (*this, reader, startSample, numSamplesToRead, numDestChannels);
+
+    return writeFromAudioReaderImpl<float> (*this, reader, startSample, numSamplesToRead, numDestChannels);
 }
 
 bool AudioFormatWriter::writeFromAudioSource (AudioSource& source, int numSamplesToRead, const int samplesPerBlock)
@@ -163,55 +225,52 @@ bool AudioFormatWriter::writeFromFloatArrays (const float* const* channels, int 
     if (numSamples <= 0)
         return true;
 
-    if (isFloatingPoint())
-        return write ((const int**) channels, numSamples);
+    jassert (numSourceChannels > 0);
 
-    std::vector<int*> chans (256);
-    std::vector<int> scratch (4096);
+    if (numSourceChannels <= 0)
+        return false;
 
-    jassert (numSourceChannels < (int) chans.size());
-    const int maxSamples = (int) scratch.size() / numSourceChannels;
+    ConstChannelsSlice source (Span<const float* const> (channels, (size_t) numSourceChannels), numSamples);
+    return writeSampleData (source);
+}
 
-    for (int i = 0; i < numSourceChannels; ++i)
-        chans[(size_t) i] = scratch.data() + (i * maxSamples);
+bool AudioFormatWriter::writeFromDoubleArrays (const double* const* channels, int numSourceChannels, int numSamples)
+{
+    if (numSamples <= 0)
+        return true;
 
-    chans[(size_t) numSourceChannels] = nullptr;
-    int startSample = 0;
+    jassert (numSourceChannels > 0);
 
-    while (numSamples > 0)
-    {
-        auto numToDo = jmin (numSamples, maxSamples);
+    if (numSourceChannels <= 0)
+        return false;
 
-        for (int i = 0; i < numSourceChannels; ++i)
-            convertFloatsToInts (chans[(size_t) i], channels[(size_t) i] + startSample, numToDo);
+    ConstChannelsSlice source (Span<const double* const> (channels, (size_t) numSourceChannels), numSamples);
+    return writeSampleData (source);
+}
 
-        if (! write ((const int**) chans.data(), numToDo))
-            return false;
+template <typename SampleType>
+bool AudioFormatWriter::writeFromAudioSampleBufferImpl (const AudioBuffer<SampleType>& buffer, int startSample, int numSamples)
+{
+    jassert (startSample >= 0 && startSample + numSamples <= buffer.getNumSamples() && buffer.getNumChannels() > 0);
 
-        startSample += numToDo;
-        numSamples  -= numToDo;
-    }
+    if (numSamples <= 0)
+        return true;
 
-    return true;
+    auto source = ConstChannelsSlice (Span<const SampleType* const> (buffer.getArrayOfReadPointers(), (size_t) buffer.getNumChannels()),
+                                      buffer.getNumSamples())
+                        .advanced (startSample)
+                        .withClampedLengthInFrames (numSamples);
+    return writeSampleData (source);
 }
 
 bool AudioFormatWriter::writeFromAudioSampleBuffer (const AudioBuffer<float>& source, int startSample, int numSamples)
 {
-    auto numSourceChannels = source.getNumChannels();
-    jassert (startSample >= 0 && startSample + numSamples <= source.getNumSamples() && numSourceChannels > 0);
+    return writeFromAudioSampleBufferImpl (source, startSample, numSamples);
+}
 
-    if (startSample == 0)
-        return writeFromFloatArrays (source.getArrayOfReadPointers(), numSourceChannels, numSamples);
-
-    const float* chans[256];
-    jassert ((int) numChannels < numElementsInArray (chans));
-
-    for (int i = 0; i < numSourceChannels; ++i)
-        chans[i] = source.getReadPointer (i, startSample);
-
-    chans[numSourceChannels] = nullptr;
-
-    return writeFromFloatArrays (chans, numSourceChannels, numSamples);
+bool AudioFormatWriter::writeFromAudioSampleBuffer (const AudioBuffer<double>& source, int startSample, int numSamples)
+{
+    return writeFromAudioSampleBufferImpl (source, startSample, numSamples);
 }
 
 bool AudioFormatWriter::flush()
@@ -367,5 +426,198 @@ void AudioFormatWriter::ThreadedWriter::setFlushInterval (int numSamplesPerFlush
 {
     buffer->setFlushInterval (numSamplesPerFlush);
 }
+
+//==============================================================================
+//==============================================================================
+#if JUCE_UNIT_TESTS
+
+class AudioFormatWriterTests final : public UnitTest
+{
+public:
+    AudioFormatWriterTests() : UnitTest ("AudioFormatWriter", UnitTestCategories::audio) {}
+
+    void runTest() override
+    {
+        testCase ("The default writeSampleData() implementation passes floats to floating point writers", [&]
+        {
+            const std::vector<double> samples { -1.5, -1.0, -0.61234567890123, 0.0, 0.31234567890123, 1.0, 1.5 };
+            const double* channels[] { samples.data() };
+
+            LegacyWriter writer (1, true);
+            expect (writer.writeFromDoubleArrays (channels, 1, (int) samples.size()));
+
+            const auto written = reinterpretToFloat (writer.channelData[0]);
+            expect (written.size() == samples.size());
+
+            if (written.size() != samples.size())
+                return;
+
+            for (auto [index, value] : enumerate (written, size_t{}))
+                expect (exactlyEqual (value, (float) samples[index]));
+        });
+
+        testCase ("The default writeSampleData() implementation passes full-range integers to fixed point writers", [&]
+        {
+            const auto maximum = std::numeric_limits<int>::max();
+
+            const std::vector<double> samples  { -1.5,     -1.0,     -0.5,                        0.0, 0.25,                        1.0,     1.5 };
+            const std::vector<int>    expected { -maximum, -maximum, roundToInt (maximum * -0.5), 0,   roundToInt (maximum * 0.25), maximum, maximum };
+            const double* channels[] { samples.data() };
+
+            LegacyWriter writer (1, false);
+            expect (writer.writeFromDoubleArrays (channels, 1, (int) samples.size()));
+            expect (writer.channelData[0] == expected);
+        });
+
+        testCase ("The default writeSampleData() implementation handles blocks larger than its internal buffer", [&]
+        {
+            constexpr auto numSamples = 10000;
+            std::vector<double> left ((size_t) numSamples), right ((size_t) numSamples);
+
+            for (auto [index, value] : enumerate (left, size_t{}))
+            {
+                value = (double) index / (double) numSamples;
+                right[index] = -value;
+            }
+
+            const double* channels[] { left.data(), right.data() };
+
+            LegacyWriter writer (2, true);
+            expect (writer.writeFromDoubleArrays (channels, 2, numSamples));
+
+            const std::array sources { &left, &right };
+
+            for (const auto [channel, samples] : enumerate (sources, size_t{}))
+            {
+                const auto written = reinterpretToFloat (writer.channelData[channel]);
+                expect (written.size() == samples->size());
+
+                if (written.size() != samples->size())
+                    return;
+
+                auto allEqual = true;
+
+                for (auto [index, value] : enumerate (written, size_t{}))
+                    allEqual = allEqual && exactlyEqual (value, (float) (*samples)[index]);
+
+                expect (allEqual);
+            }
+        });
+
+        testCase ("The default write() implementation passes integers from fixed point writers to writeSampleData()", [&]
+        {
+            const std::vector<int> samples { std::numeric_limits<int>::min(), -0x40000000, 0, 0x40000000, std::numeric_limits<int>::max() };
+            const int* channels[] { samples.data(), nullptr };
+
+            Writer writer (1, false);
+
+            JUCE_BEGIN_IGNORE_DEPRECATION_WARNINGS
+            expect (writer.write (channels, (int) samples.size()));
+            JUCE_END_IGNORE_DEPRECATION_WARNINGS
+
+            expect (writer.channelData[0] == std::vector<double> { -1.0, -0.5, 0.0, 0.5, 1.0 - 1.0 / 2147483648.0 });
+        });
+
+        testCase ("The default write() implementation passes floats from floating point writers to writeSampleData()", [&]
+        {
+            const std::vector<float> samples { -1.0f, -0.5f, 0.0f, 0.25f, 1.0f };
+            const float* channels[] { samples.data(), nullptr };
+
+            Writer writer (1, true);
+
+            JUCE_BEGIN_IGNORE_DEPRECATION_WARNINGS
+            expect (writer.write (reinterpret_cast<const int**> (channels), (int) samples.size()));
+            JUCE_END_IGNORE_DEPRECATION_WARNINGS
+
+            expect (writer.channelData[0] == std::vector<double> { -1.0, -0.5, 0.0, 0.25, 1.0 });
+        });
+
+        testCase ("Samples beyond the start of an AudioBuffer can be written", [&]
+        {
+            AudioBuffer<float> buffer (2, 6);
+
+            for (int channel = 0; channel < 2; ++channel)
+                for (int sample = 0; sample < 6; ++sample)
+                    buffer.setSample (channel, sample, (float) (channel * 8 + sample) / 16.0f);
+
+            Writer writer (2, true);
+            expect (writer.writeFromAudioSampleBuffer (buffer, 2, 3));
+
+            expect (writer.channelData[0] == std::vector<double> { 0.125, 0.1875, 0.25 });
+            expect (writer.channelData[1] == std::vector<double> { 0.625, 0.6875, 0.75 });
+        });
+    }
+
+private:
+    // A writer that only overrides the deprecated write(), to test the default
+    // implementation of writeSampleData()
+    struct LegacyWriter final : public AudioFormatWriter
+    {
+        LegacyWriter (int numChannelsToUse, bool isFloatingPoint)
+            : AudioFormatWriter (nullptr, "test", 44100.0, (unsigned int) numChannelsToUse, 32),
+              channelData ((size_t) numChannelsToUse)
+        {
+            usesFloatingPointData = isFloatingPoint;
+        }
+
+        JUCE_BEGIN_IGNORE_DEPRECATION_WARNINGS
+        bool write (const int** samplesToWrite, int numSamples) override
+        {
+            size_t numChannelsInWrite = 0;
+
+            while (samplesToWrite[numChannelsInWrite] != nullptr)
+                ++numChannelsInWrite;
+
+            for (size_t ch = 0; ch < jmin (channelData.size(), numChannelsInWrite); ++ch)
+                channelData[ch].insert (channelData[ch].end(), samplesToWrite[ch], samplesToWrite[ch] + numSamples);
+
+            return true;
+        }
+        JUCE_END_IGNORE_DEPRECATION_WARNINGS
+
+        std::vector<std::vector<int>> channelData;
+    };
+
+    // A writer that overrides writeSampleData() and stores the samples as doubles, to
+    // test the default implementation of the deprecated write()
+    struct Writer final : public AudioFormatWriter
+    {
+        Writer (int numChannelsToUse, bool isFloatingPoint)
+            : AudioFormatWriter (nullptr, "test", 44100.0, (unsigned int) numChannelsToUse, 32),
+              channelData ((size_t) numChannelsToUse)
+        {
+            usesFloatingPointData = isFloatingPoint;
+        }
+
+        bool writeSampleData (ConstChannelsSlice& source) override
+        {
+            const auto numSamples = source.getNumFramesRemaining();
+            const auto numSamplesToAppend = (size_t) numSamples;
+            std::vector<double*> channels (channelData.size());
+
+            for (auto [index, channel] : enumerate (channelData, size_t{}))
+            {
+                channel.resize (channel.size() + numSamplesToAppend);
+                channels[index] = channel.data() + channel.size() - numSamplesToAppend;
+            }
+
+            source.readSamplesInto ({ Span<double* const> (channels.data(), channels.size()), numSamples });
+            return true;
+        }
+
+        std::vector<std::vector<double>> channelData;
+    };
+
+    static std::vector<float> reinterpretToFloat (const std::vector<int>& ints)
+    {
+        std::vector<float> result (ints.size());
+        memcpy (result.data(), ints.data(), ints.size() * sizeof (int));
+        return result;
+    }
+};
+
+static AudioFormatWriterTests audioFormatWriterTests;
+
+#endif
 
 } // namespace juce

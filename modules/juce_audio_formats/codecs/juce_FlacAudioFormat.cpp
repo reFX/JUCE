@@ -106,28 +106,20 @@ public:
         reservoir.setSize ((int) numChannels, 2 * (int) info.max_blocksize, false, false, true);
     }
 
-    bool readSamples (int* const* destSamples, int numDestChannels, int startOffsetInDestBuffer,
-                      int64 startSampleInFile, int numSamples) override
+    bool readSampleData (ChannelsSlice& destChannels, int64 startSampleInFile) override
     {
         if (! ok)
             return false;
 
         const auto getBufferedRange = [this] { return bufferedRange; };
 
-        const auto readFromReservoir = [this, &destSamples, &numDestChannels, &startOffsetInDestBuffer, &startSampleInFile] (const Range<int64> rangeToRead)
+        const auto readFromReservoir = [this, &destChannels] (const Range<int64> rangeToRead)
         {
-            const auto bufferIndices = rangeToRead - bufferedRange.getStart();
-            const auto writePos = (int64) startOffsetInDestBuffer + (rangeToRead.getStart() - startSampleInFile);
-
-            for (int i = jmin (numDestChannels, reservoir.getNumChannels()); --i >= 0;)
-            {
-                if (destSamples[i] != nullptr)
-                {
-                    memcpy (destSamples[i] + writePos,
-                            reservoir.getReadPointer (i) + bufferIndices.getStart(),
-                            (size_t) bufferIndices.getLength() * sizeof (int));
-                }
-            }
+            destChannels.writeSamplesFrom (ConstChannelsSlice { Span<const int* const> (reinterpret_cast<const int* const*> (reservoir.getArrayOfReadPointers()),
+                                                                                        (size_t) reservoir.getNumChannels()),
+                                                                reservoir.getNumSamples() }
+                .advanced (rangeToRead.getStart() - bufferedRange.getStart())
+                .withClampedLengthInFrames (rangeToRead.getLength()));
         };
 
         const auto fillReservoir = [this] (const int64 requestedStart)
@@ -138,35 +130,40 @@ public:
                 return;
             }
 
+            const auto readNextFrame = [this]
+            {
+                bufferedRange = emptyRange (bufferedRange.getEnd());
+                FLAC__stream_decoder_process_single (decoder);
+            };
+
             if (requestedStart < bufferedRange.getStart()
                 || jmax (bufferedRange.getEnd(), bufferedRange.getStart() + (int64) 511) < requestedStart)
             {
-                // had some problems with flac crashing if the read pos is aligned more
-                // accurately than this. Probably fixed in newer versions of the library, though.
+                // Starting the reservoir a little before the requested position means that
+                // a short step backwards doesn't need another seek
                 bufferedRange = emptyRange (requestedStart & ~511);
                 FLAC__stream_decoder_seek_absolute (decoder, (FLAC__uint64) bufferedRange.getStart());
-                return;
+            }
+            else
+            {
+                readNextFrame();
             }
 
-            bufferedRange = emptyRange (bufferedRange.getEnd());
-            FLAC__stream_decoder_process_single (decoder);
+            // The reservoir must hold the requested position unless the stream has ended,
+            // but a frame may end before that position
+            while (! bufferedRange.isEmpty() && bufferedRange.getEnd() <= requestedStart)
+                readNextFrame();
         };
 
-        const auto remainingSamples = Reservoir::doBufferedRead (Range<int64> { startSampleInFile, startSampleInFile + numSamples },
-                                                                 getBufferedRange,
-                                                                 readFromReservoir,
-                                                                 fillReservoir);
-
-        if (! remainingSamples.isEmpty())
-            for (int i = numDestChannels; --i >= 0;)
-                if (destSamples[i] != nullptr)
-                    zeromem (destSamples[i] + startOffsetInDestBuffer + (remainingSamples.getStart() - startSampleInFile),
-                             (size_t) remainingSamples.getLength() * sizeof (int));
+        Reservoir::doBufferedRead (Range<int64> { startSampleInFile, startSampleInFile + destChannels.getNumFramesRemaining() },
+                                   getBufferedRange,
+                                   readFromReservoir,
+                                   fillReservoir);
 
         return true;
     }
 
-    void useSamples (const FLAC__int32* const buffer[], int numSamples)
+    void useSamples (const FLAC__int32* const buffer[], int numChannelsInFrame, int numSamples)
     {
         if (scanningForLength)
         {
@@ -181,18 +178,17 @@ public:
 
             for (int i = 0; i < (int) numChannels; ++i)
             {
-                auto* src = buffer[i];
-                int n = i;
-
-                while (src == nullptr && n > 0)
-                    src = buffer [--n];
-
-                if (src != nullptr)
+                // A frame may hold fewer channels than the stream header declares
+                if (auto* src = i < numChannelsInFrame ? buffer[i] : nullptr)
                 {
                     auto* dest = reinterpret_cast<int*> (reservoir.getWritePointer (i));
 
                     for (int j = 0; j < numSamples; ++j)
                         dest[j] = src[j] << bitsToShift;
+                }
+                else
+                {
+                    reservoir.clear (i, 0, numSamples);
                 }
             }
 
@@ -235,7 +231,7 @@ public:
                                                           const FLAC__int32* const buffer[],
                                                           void* client_data)
     {
-        static_cast<FlacReader*> (client_data)->useSamples (buffer, (int) frame->header.blocksize);
+        static_cast<FlacReader*> (client_data)->useSamples (buffer, (int) frame->header.channels, (int) frame->header.blocksize);
         return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
     }
 
@@ -264,7 +260,7 @@ private:
 class FlacWriter final : public AudioFormatWriter
 {
 public:
-    FlacWriter (OutputStream* out, double rate, uint32 numChans, uint32 bits, int qualityOptionIndex)
+    FlacWriter (OutputStream* out, double rate, uint32 numChans, uint32 bits, int qualityOptionIndex, uint32 blockSize = 0)
         : AudioFormatWriter (out, flacFormatName, rate, numChans, bits),
           streamStartPos (output != nullptr ? jmax (output->getPosition(), 0ll) : 0ll)
     {
@@ -278,7 +274,7 @@ public:
         FLAC__stream_encoder_set_channels (encoder, numChannels);
         FLAC__stream_encoder_set_bits_per_sample (encoder, jmin ((unsigned int) 24, bitsPerSample));
         FLAC__stream_encoder_set_sample_rate (encoder, (unsigned int) sampleRate);
-        FLAC__stream_encoder_set_blocksize (encoder, 0);
+        FLAC__stream_encoder_set_blocksize (encoder, blockSize);
         FLAC__stream_encoder_set_do_escape_coding (encoder, true);
 
         ok = FLAC__stream_encoder_init_stream (encoder,
@@ -304,36 +300,27 @@ public:
     }
 
     //==============================================================================
-    bool write (const int** samplesToWrite, int numSamples) override
+    bool writeSampleData (ConstChannelsSlice& source) override
     {
         if (! ok)
             return false;
 
-        HeapBlock<int*> channels;
-        HeapBlock<int> temp;
-        auto bitsToShift = 32 - (int) bitsPerSample;
+        const auto numSamples = (int) source.getNumFramesRemaining();
+        const auto numSamplesPerChannel = (size_t) numSamples;
 
-        if (bitsToShift > 0)
-        {
-            temp.malloc (numChannels * (size_t) numSamples);
-            channels.calloc (numChannels + 1);
+        writeBuffer.resize (numChannels * numSamplesPerChannel);
+        writeChannels.resize (numChannels);
 
-            for (unsigned int i = 0; i < numChannels; ++i)
-            {
-                if (samplesToWrite[i] == nullptr)
-                    break;
+        for (auto [index, channel] : enumerate (writeChannels, size_t{}))
+            channel = writeBuffer.data() + index * numSamplesPerChannel;
 
-                auto* destData = temp.get() + i * (size_t) numSamples;
-                channels[i] = destData;
+        source.readSamplesInto ({ Span<int* const> (writeChannels.data(), writeChannels.size()), numSamples });
 
-                for (int j = 0; j < numSamples; ++j)
-                    destData[j] = (samplesToWrite[i][j] >> bitsToShift);
-            }
+        if (const auto bitsToShift = 32 - (int) bitsPerSample; bitsToShift > 0)
+            for (auto& sample : writeBuffer)
+                sample >>= bitsToShift;
 
-            samplesToWrite = const_cast<const int**> (channels.get());
-        }
-
-        return FLAC__stream_encoder_process (encoder, (const FLAC__int32**) samplesToWrite, (unsigned) numSamples) != 0;
+        return FLAC__stream_encoder_process (encoder, (const FLAC__int32**) writeChannels.data(), (unsigned) numSamples) != 0;
     }
 
     bool writeData (const void* const data, const int size) const
@@ -418,6 +405,8 @@ public:
 private:
     FLAC__StreamEncoder* encoder;
     int64 streamStartPos;
+    std::vector<int> writeBuffer;
+    std::vector<int*> writeChannels;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (FlacWriter)
 };
@@ -477,6 +466,166 @@ StringArray FlacAudioFormat::getQualityOptions()
 {
     return { "0 (Fastest)", "1", "2", "3", "4", "5 (Default)","6", "7", "8 (Highest quality)" };
 }
+
+//==============================================================================
+#if JUCE_UNIT_TESTS
+
+struct FlacAudioFormatTests final : public UnitTest
+{
+    FlacAudioFormatTests()  : UnitTest ("FLAC audio format tests", UnitTestCategories::audio) {}
+
+    void runTest() override
+    {
+        testCase ("Channels that the stream header declares but the frames lack are silent", [&]
+        {
+            expectChannelsMissingFromFramesAreSilent (0);
+        });
+
+        testCase ("Channels that the frames lack are silent after a seek", [&]
+        {
+            // A read that starts inside a frame makes the decoder seek
+            expectChannelsMissingFromFramesAreSilent (1000);
+        });
+
+        // A seek is rounded down to 512 samples, so these are shorter than that, not a
+        // multiple of it, and the encoder's default
+        constexpr int blockSizes[] { 192, 1152, 4096 };
+
+        testCase ("A read that seeks returns the same samples as a sequential read", [&]
+        {
+            // Every step backwards makes the decoder seek
+            for (const auto blockSize : blockSizes)
+                expectReadsMatchSequentialRead (blockSize, -100);
+        });
+
+        testCase ("A read a short way ahead of the last one returns the same samples as a sequential read", [&]
+        {
+            // A step forwards that is this short is decoded without seeking
+            for (const auto blockSize : blockSizes)
+                expectReadsMatchSequentialRead (blockSize, 300);
+        });
+    }
+
+    void expectChannelsMissingFromFramesAreSilent (int64 readStart)
+    {
+        constexpr auto numSamplesInFile = 16384;
+        constexpr auto numSamplesToRead = 512;
+        constexpr auto amplitude = 0.5f;
+
+        FlacAudioFormat format;
+        MemoryBlock mono;
+
+        {
+            std::unique_ptr<OutputStream> out = std::make_unique<MemoryOutputStream> (mono, false);
+            auto writer = format.createWriterFor (out, AudioFormatWriterOptions{}.withSampleRate (44100)
+                                                                                 .withNumChannels (1)
+                                                                                 .withBitsPerSample (16));
+            AudioBuffer<float> source (1, numSamplesInFile);
+
+            for (int i = 0; i < numSamplesInFile; ++i)
+                source.setSample (0, i, amplitude * std::sin ((float) i * 0.1f));
+
+            expect (writer != nullptr && writer->writeFromAudioSampleBuffer (source, 0, numSamplesInFile));
+        }
+
+        const auto read = [&] (const MemoryBlock& data, int expectedNumChannels) -> AudioBuffer<float>
+        {
+            const auto reader = rawToUniquePtr (format.createReaderFor (new MemoryInputStream (data, false), true));
+            expect (reader != nullptr);
+
+            if (reader == nullptr)
+                return {};
+
+            expectEquals ((int) reader->numChannels, expectedNumChannels);
+
+            AudioBuffer<float> buffer ((int) reader->numChannels, numSamplesToRead);
+            expect (reader->read (&buffer, 0, numSamplesToRead, readStart, true, true));
+            return buffer;
+        };
+
+        const auto expected = read (mono, 1);
+        expectEquals (expected.getNumSamples(), numSamplesToRead);
+
+        if (expected.getNumSamples() != numSamplesToRead)
+            return;
+
+        expect (amplitude * 0.5f < expected.getMagnitude (0, numSamplesToRead));
+
+        for (const auto numDeclaredChannels : { 2, 8 })
+        {
+            // The stream header holds one less than the channel count in bits 1 to 3 of this byte
+            auto data = mono;
+            auto& channelByte = static_cast<uint8*> (data.getData())[20];
+            channelByte = (uint8) ((channelByte & ~0x0e) | ((numDeclaredChannels - 1) << 1));
+
+            const auto buffer = read (data, numDeclaredChannels);
+            expectEquals (buffer.getNumSamples(), numSamplesToRead);
+
+            if (buffer.getNumSamples() != numSamplesToRead)
+                continue;
+
+            expect (std::equal (buffer.getReadPointer (0),
+                                buffer.getReadPointer (0) + numSamplesToRead,
+                                expected.getReadPointer (0)));
+
+            for (int channel = 1; channel < buffer.getNumChannels(); ++channel)
+                expectEquals (buffer.getMagnitude (channel, 0, numSamplesToRead), 0.0f);
+        }
+    }
+
+    void expectReadsMatchSequentialRead (int blockSize, int step)
+    {
+        constexpr auto numSamplesInFile = 16384;
+        constexpr auto numSamplesToRead = 16;
+
+        MemoryBlock data;
+
+        {
+            FlacWriter writer (new MemoryOutputStream (data, false), 44100.0, 1, 16, 0, (uint32) blockSize);
+            AudioBuffer<float> source (1, numSamplesInFile);
+
+            // No sample is zero, so a read that returns silence can't match
+            for (int i = 0; i < numSamplesInFile; ++i)
+                source.setSample (0, i, 0.25f + 0.5f * (float) i / (float) numSamplesInFile
+                                              + 0.1f * std::sin ((float) i * 0.1f));
+
+            expect (writer.ok && writer.writeFromAudioSampleBuffer (source, 0, numSamplesInFile));
+        }
+
+        FlacAudioFormat format;
+
+        const auto createReader = [&]
+        {
+            return rawToUniquePtr (format.createReaderFor (new MemoryInputStream (data, false), true));
+        };
+
+        const auto sequentialReader = createReader();
+        const auto reader = createReader();
+        expect (sequentialReader != nullptr && reader != nullptr);
+
+        if (sequentialReader == nullptr || reader == nullptr)
+            return;
+
+        AudioBuffer<float> expected (1, numSamplesInFile);
+        expect (sequentialReader->read (&expected, 0, numSamplesInFile, 0, true, true));
+        expect (0.1f < expected.findMinMax (0, 0, numSamplesInFile).getStart());
+
+        AudioBuffer<float> buffer (1, numSamplesToRead);
+        const Range<int> readStarts { 0, numSamplesInFile - numSamplesToRead + 1 };
+
+        for (auto start = step < 0 ? readStarts.getEnd() - 1 : 0; readStarts.contains (start); start += step)
+        {
+            expect (reader->read (&buffer, 0, numSamplesToRead, start, true, true));
+            expect (std::equal (buffer.getReadPointer (0),
+                                buffer.getReadPointer (0) + numSamplesToRead,
+                                expected.getReadPointer (0, start)));
+        }
+    }
+};
+
+static const FlacAudioFormatTests flacAudioFormatTests;
+
+#endif
 
 #endif
 

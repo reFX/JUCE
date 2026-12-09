@@ -44,7 +44,7 @@
 
   ID:                 juce_audio_formats
   vendor:             juce
-  version:            9.0.2
+  version:            9.0.8
   name:               JUCE audio file format codecs
   description:        Classes for reading and writing various audio file formats.
   website:            http://www.juce.com/juce
@@ -155,6 +155,7 @@
 #endif
 
 //==============================================================================
+#include "format/juce_ChannelsSlice.h"
 #include "format/juce_AudioFormatReader.h"
 #include "format/juce_AudioFormatWriterOptions.h"
 #include "format/juce_AudioFormatWriter.h"

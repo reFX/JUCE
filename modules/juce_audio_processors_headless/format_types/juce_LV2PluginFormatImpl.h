@@ -39,6 +39,7 @@
 #include <juce_audio_processors_headless/format_types/juce_LV2Common.h>
 #include <juce_audio_processors_headless/format_types/juce_LV2Resources.h>
 #include <juce_audio_processors_headless/utilities/juce_FlagCache.h>
+#include <juce_core/detail/juce_FunctionPointerDestructor.h>
 
 #include <thread>
 
@@ -124,7 +125,7 @@ public:
     WindowSizeChangeDetector()
         : hook (SetWindowsHookEx (WH_CALLWNDPROC,
                                   callWndProc,
-                                  (HINSTANCE) juce::Process::getCurrentModuleInstanceHandle(),
+                                  nullptr,
                                   GetCurrentThreadId()))
     {}
 
@@ -202,12 +203,7 @@ private:
 };
 #endif
 
-struct FreeLilvNode
-{
-    void operator() (LilvNode* ptr) const noexcept { lilv_node_free (ptr); }
-};
-
-using OwningNode = std::unique_ptr<LilvNode, FreeLilvNode>;
+using OwningNode = std::unique_ptr<LilvNode, FunctionPointerDestructor<lilv_node_free>>;
 
 template <typename Traits>
 class TypesafeLilvNode
@@ -301,10 +297,10 @@ struct UsefulUris
    #undef X
 };
 
-template <typename Ptr, typename Free>
+template <typename Ptr, auto free>
 struct OwningPtrTraits
 {
-    using type = std::unique_ptr<Ptr, Free>;
+    using type = std::unique_ptr<Ptr, FunctionPointerDestructor<free>>;
     static const Ptr* get (const type& t) noexcept { return t.get(); }
 };
 
@@ -402,30 +398,24 @@ private:
     type nodes{};
 };
 
-struct NodesFree
-{
-    void operator() (LilvNodes* ptr) const noexcept { lilv_nodes_free (ptr); }
-};
-
-using OwningNodes    = NodesImpl<OwningPtrTraits<LilvNodes, NodesFree>>;
+using OwningNodes    = NodesImpl<OwningPtrTraits<LilvNodes, lilv_nodes_free>>;
 using NonOwningNodes = NodesImpl<NonOwningPtrTraits<LilvNodes>>;
 
 class ScalePoints
 {
 public:
-    explicit ScalePoints (const LilvScalePoints* pt)
+    explicit ScalePoints (LilvScalePoints* pt)
         : points (pt) {}
 
     ScalePointsIterator begin() const noexcept
     {
-        return points == nullptr ? ScalePointsIterator{}
-                                 : ScalePointsIterator { points };
+        return ScalePointsIterator { points.get() };
     }
 
     ScalePointsIterator end() const noexcept { return {}; }
 
 private:
-    const LilvScalePoints* points = nullptr;
+    std::unique_ptr<LilvScalePoints, FunctionPointerDestructor<lilv_scale_points_free>> points;
 };
 
 class ScalePoint
@@ -829,13 +819,8 @@ struct OptionalExtension
 
 class Instance
 {
-    struct Free
-    {
-        void operator() (LilvInstance* ptr) const noexcept { lilv_instance_free (ptr); }
-    };
-
 public:
-    using Ptr = std::unique_ptr<LilvInstance, Free>;
+    using Ptr = std::unique_ptr<LilvInstance, FunctionPointerDestructor<lilv_instance_free>>;
     using GetExtensionData = const void* (*) (const char*);
 
     Instance (const Plugin& pluginIn, double sampleRate, const LV2_Feature* const* features)
@@ -1744,6 +1729,12 @@ public:
 
     void addEventToSequence (int64_t timestamp, uint32_t type, uint32_t size, const void* content)
     {
+        // Only whole events are written, so that the sequence never ends with part of an event
+        const auto numBytesAvailable = forge.get()->size - forge.get()->offset;
+
+        if (numBytesAvailable < sizeof (LV2_Atom_Event) || numBytesAvailable - sizeof (LV2_Atom_Event) < size)
+            return;
+
         lv2_atom_forge_frame_time (forge.get(), timestamp);
         lv2_atom_forge_atom (forge.get(), size, type);
         lv2_atom_forge_write (forge.get(), content, size);
@@ -1778,11 +1769,9 @@ private:
     SupportsTime time = SupportsTime::no;
 };
 
-struct FreeString { void operator() (void* ptr) const noexcept { lilv_free (ptr); } };
-
 static File bundlePathFromUri (const char* uri)
 {
-    return File { std::unique_ptr<char, FreeString> { lilv_file_uri_parse (uri, nullptr) }.get() };
+    return File { std::unique_ptr<char, FunctionPointerDestructor<lilv_free>> { lilv_file_uri_parse (uri, nullptr) }.get() };
 }
 
 class Plugins
@@ -1836,12 +1825,7 @@ private:
     type classes{};
 };
 
-struct PluginClassesFree
-{
-    void operator() (LilvPluginClasses* ptr) const noexcept { lilv_plugin_classes_free (ptr); }
-};
-
-using OwningPluginClasses    = PluginClassesImpl<OwningPtrTraits<LilvPluginClasses, PluginClassesFree>>;
+using OwningPluginClasses    = PluginClassesImpl<OwningPtrTraits<LilvPluginClasses, lilv_plugin_classes_free>>;
 using NonOwningPluginClasses = PluginClassesImpl<NonOwningPtrTraits<LilvPluginClasses>>;
 
 class World
@@ -1889,12 +1873,7 @@ public:
     LilvWorld* get() const { return world.get(); }
 
 private:
-    struct Free
-    {
-        void operator() (LilvWorld* ptr) const noexcept { lilv_world_free (ptr); }
-    };
-
-    std::unique_ptr<LilvWorld, Free> world;
+    std::unique_ptr<LilvWorld, FunctionPointerDestructor<lilv_world_free>> world;
 };
 
 class Ports
@@ -2161,12 +2140,12 @@ public:
 
     std::string toString (LilvWorld* world, LV2_URID_Map* map, LV2_URID_Unmap* unmap, const char* uri) const
     {
-        std::unique_ptr<char, FreeString> result { lilv_state_to_string (world,
-                                                                         map,
-                                                                         unmap,
-                                                                         state.get(),
-                                                                         uri,
-                                                                         nullptr) };
+        std::unique_ptr<char, FunctionPointerDestructor<lilv_free>> result { lilv_state_to_string (world,
+                                                                                                   map,
+                                                                                                   unmap,
+                                                                                                   state.get(),
+                                                                                                   uri,
+                                                                                                   nullptr) };
         return std::string { result.get() };
     }
 
@@ -2246,12 +2225,7 @@ public:
     };
 
 private:
-    struct Free
-    {
-        void operator() (LilvState* ptr) const noexcept { lilv_state_free (ptr); }
-    };
-
-    std::unique_ptr<LilvState, Free> state;
+    std::unique_ptr<LilvState, FunctionPointerDestructor<lilv_state_free>> state;
 
     JUCE_LEAK_DETECTOR (PluginState)
 };
@@ -2685,12 +2659,7 @@ public:
     }
 
 private:
-    struct Free
-    {
-        void operator() (LilvUIs* ptr) const noexcept { lilv_uis_free (ptr); }
-    };
-
-    std::unique_ptr<LilvUIs, Free> uis;
+    std::unique_ptr<LilvUIs, FunctionPointerDestructor<lilv_uis_free>> uis;
 };
 
 //==============================================================================
@@ -3973,9 +3942,12 @@ private:
             if (event->body.type == instance->urids.mLV2_MIDI__MidiEvent)
                 midi.addEvent (event + 1, static_cast<int> (event->body.size), static_cast<int> (event->time.frames));
 
-            if (lv2_atom_forge_is_object_type (port.getForge().get(), event->body.type))
+            if (lv2_atom_forge_is_object_type (port.getForge().get(), event->body.type)
+                && sizeof (LV2_Atom_Object_Body) <= event->body.size)
+            {
                 if (reinterpret_cast<const LV2_Atom_Object_Body*> (event + 1)->otype == instance->urids.mLV2_STATE__StateChanged)
                     updateHostDisplay (ChangeDetails{}.withNonParameterStateChanged (true));
+            }
 
             patchSetHelper.processPatchSet (event, PatchSetCallback { parameterValues });
         }
@@ -4233,29 +4205,28 @@ public:
     void findAllTypesForFile (OwnedArray<PluginDescription>& result,
                               const String& identifier)
     {
+        std::vector<const LilvPlugin*> plugins;
+
+        if (auto* plugin = findPluginByUri (identifier))
+            plugins.push_back (plugin);
+
         if (File::isAbsolutePath (identifier))
-            world->loadBundle (world->newFileUri (nullptr, File::addTrailingSeparator (identifier).toRawUTF8()));
-
-        std::vector<const LilvPlugin*> plugins { findPluginByUri (identifier) };
-        findPluginsByFile (identifier, plugins);
-
-        for (const auto& plugin : plugins)
         {
-            if (auto desc = getDescription (plugin); desc.fileOrIdentifier.isNotEmpty())
-            {
-                result.add (std::make_unique<PluginDescription> (desc));
-            }
+            // Constructing a File expands a leading '~', which lilv would otherwise treat as a relative path
+            const File bundle { identifier };
+            world->loadBundle (world->newFileUri (nullptr, File::addTrailingSeparator (bundle.getFullPathName()).toRawUTF8()));
+            findPluginsByFile (bundle, plugins);
         }
+
+        for (const auto* plugin : plugins)
+            if (auto desc = getDescription (plugin); desc.fileOrIdentifier.isNotEmpty())
+                result.add (std::make_unique<PluginDescription> (desc));
     }
 
     bool fileMightContainThisPluginType (const String& file) const
     {
         // If the string looks like a URI, then it could be a valid LV2 identifier
-        const auto* data = file.toRawUTF8();
-        const auto numBytes = file.getNumBytesAsUTF8();
-        std::vector<uint8_t> vec (numBytes + 1, 0);
-        std::copy (data, data + numBytes, vec.begin());
-        return serd_uri_string_has_scheme (vec.data()) || file.endsWith (".lv2");
+        return hasUriScheme (file) || file.endsWith (".lv2");
     }
 
     String getNameOfPluginFromIdentifier (const String& identifier)
@@ -4563,11 +4534,21 @@ private:
         world->loadAllFromPaths (world->newString (joined.toRawUTF8()));
     }
 
-    struct Free { void operator() (char* ptr) const noexcept { free (ptr); } };
-    using StringPtr = std::unique_ptr<char, Free>;
+    using StringPtr = std::unique_ptr<char, FunctionPointerDestructor<free>>;
+
+    static bool hasUriScheme (const String& s)
+    {
+        // A Windows drive letter followed by a colon also satisfies serd's definition of a scheme
+        return ! File::isAbsolutePath (s)
+            && serd_uri_string_has_scheme (reinterpret_cast<const uint8_t*> (s.toRawUTF8()));
+    }
 
     const LilvPlugin* findPluginByUri (const String& s)
     {
+        // Passing a bundle path to lilv_new_uri makes sord print "attempt to map invalid URI" on stderr.
+        if (! hasUriScheme (s))
+            return nullptr;
+
         return world->getAllPlugins().getByUri (world->newUri (s.toRawUTF8()));
     }
 

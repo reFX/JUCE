@@ -52,6 +52,11 @@ extern "C"
     // Unavailable on Ubuntu 18.04
     [[gnu::weak]] FT_Error FT_Done_MM_Var (FT_Library, FT_MM_Var*);
     [[gnu::weak]] FT_Error FT_Set_Named_Instance (FT_Face, FT_UInt);
+
+   #if JUCE_USE_FONTCONFIG
+    // Available since fontconfig 2.17
+    [[gnu::weak]] void FcConfigSetDefaultSubstitute (FcConfig*, FcPattern*);
+   #endif
 } // extern "C"
 
 struct FTLibWrapper final : public ReferenceCountedObject
@@ -611,6 +616,12 @@ public:
             return pattern;
         };
 
+        const auto coversText = [&] (const Typeface::Ptr& typeface)
+        {
+            return typeface != nullptr
+                && (text.isEmpty() || typeface->getNominalGlyphForCodepoint (*text.getCharPointer()).has_value());
+        };
+
         const auto fallbackWithFamily = std::invoke ([&]
         {
             auto pattern = makeBasicPattern();
@@ -623,12 +634,13 @@ public:
             return fromPattern (pattern.get());
         });
 
-        if (text.isEmpty() || fallbackWithFamily->getNominalGlyphForCodepoint (*text.getCharPointer()).has_value())
+        if (coversText (fallbackWithFamily))
             return fallbackWithFamily;
 
-        const auto fallbackWithoutFamily = fromPattern (makeBasicPattern().get());
-        jassert (fallbackWithoutFamily->getNominalGlyphForCodepoint (*text.getCharPointer()).has_value());
-        return fallbackWithoutFamily;
+        if (const auto fallbackWithoutFamily = fromPattern (makeBasicPattern().get()); coversText (fallbackWithoutFamily))
+            return fallbackWithoutFamily;
+
+        return {};
        #else
         // Font substitution will not work unless fontconfig is enabled.
         jassertfalse;
@@ -676,7 +688,13 @@ private:
         const auto library = FTTypefaceList::getInstance()->getLibrary();
 
         FcConfigSubstitute (library->fcConfig.get(), pattern, FcMatchPattern);
-        FcDefaultSubstitute (pattern);
+
+        // Where this function exists, FcDefaultSubstitute makes fontconfig load its process-wide
+        // configuration as well as ours, and that configuration is only freed by FcFini
+        if (FcConfigSetDefaultSubstitute != nullptr)
+            FcConfigSetDefaultSubstitute (library->fcConfig.get(), pattern);
+        else
+            FcDefaultSubstitute (pattern);
 
         FcResult result{};
         const FcPatternPtr matched { FcFontMatch (library->fcConfig.get(), pattern, &result) };

@@ -117,9 +117,22 @@ static bool readFromDirect2DBitmap (ComSmartPtr<ID2D1DeviceContext1> context,
                                                               size,
                                                               D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW);
 
+    if (readableBitmap == nullptr)
+    {
+        // Unable to allocate a new temporary bitmap
+        return false;
+    }
+
     const auto dstPoint = D2D1::Point2U();
     const auto srcRect = D2DUtilities::toRECT_U (D2DUtilities::rectFromSize (size));
-    readableBitmap->CopyFromBitmap (&dstPoint, bitmap, &srcRect);
+    const auto copyResult = readableBitmap->CopyFromBitmap (&dstPoint, bitmap, &srcRect);
+
+    if (copyResult != S_OK)
+    {
+        // Target bitmap is too small, has incorrect format, or some other problem
+        jassertfalse;
+        return false;
+    }
 
     // This is only used to construct a read-only BitmapData backed by a texture for conversion to a
     // software image
@@ -175,7 +188,11 @@ static bool readFromDirect2DBitmap (ComSmartPtr<ID2D1DeviceContext1> context,
             };
 
             D2D1_MAPPED_RECT mapped{};
-            bitmap->Map (D2D1_MAP_OPTIONS_READ, &mapped);
+            const auto mapResult = bitmap->Map (D2D1_MAP_OPTIONS_READ, &mapped);
+
+            if (mapResult != S_OK)
+                return;
+
             const auto dataEnd = mapped.bits + bitmap->GetPixelSize().height * mapped.pitch;
 
             bd.pixelFormat = pixelFormat;
@@ -194,8 +211,12 @@ static bool readFromDirect2DBitmap (ComSmartPtr<ID2D1DeviceContext1> context,
                                             (int) size.width,
                                             (int) size.height } };
 
-    Image::BitmapData dstData { Image { target }, Image::BitmapData::writeOnly };
-    dstData.convertFrom ({ srcImage, Image::BitmapData::readOnly });
+    Image::BitmapData srcData { srcImage, Image::BitmapData::readOnly };
+
+    if (srcData.data == nullptr)
+        return false;
+
+    Image::BitmapData { Image { target }, Image::BitmapData::writeOnly }.convertFrom (srcData);
 
     return true;
 }
@@ -494,6 +515,11 @@ auto Direct2DPixelData::createNativeContext() -> std::unique_ptr<Context>
 
     if (maxSize < width || maxSize < height)
         return nullptr;
+
+    // If the graphics device holding the only up-to-date copy of the image has gone away, then
+    // that copy is lost, and the main-memory copy is the most recent one that remains.
+    if (state == State::outdated && ! canBackup())
+        state = State::drawn;
 
     const auto iter = getIteratorForDevice (device);
     jassert (iter != pagesForDevice.end());

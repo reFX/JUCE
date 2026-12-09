@@ -59,67 +59,19 @@ namespace juce
 
 namespace OggVorbisNamespace
 {
+ // The stdio callbacks that vorbisfile.h can define aren't used
+ #define OV_EXCLUDE_STATIC_CALLBACKS 1
+
 #if JUCE_INCLUDE_OGGVORBIS_CODE || ! defined (JUCE_INCLUDE_OGGVORBIS_CODE)
- JUCE_BEGIN_IGNORE_WARNINGS_MSVC (4267 4127 4244 4100 4701 4702 4013 4133 4206 4305 4189 4706 4995 4365 4456 4457 4459 6297 6011 6001 6308 6255 6386 6385 6246 6387 6263 6262 28182 4242)
-
- JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE ("-Wcast-align",
-                                      "-Wconversion",
-                                      "-Wdeprecated-register",
-                                      "-Wfloat-conversion",
-                                      "-Wfloat-equal",
-                                      "-Wmaybe-uninitialized",
-                                      "-Wmisleading-indentation",
-                                      "-Wmissing-prototypes",
-                                      "-Wredundant-decls",
-                                      "-Wshadow",
-                                      "-Wsign-conversion",
-                                      "-Wswitch-default",
-                                      "-Wswitch-enum",
-                                      "-Wzero-as-null-pointer-constant")
-
- JUCE_BEGIN_IGNORE_DEPRECATION_WARNINGS
-
- JUCE_BEGIN_NO_SANITIZE ("undefined")
-
  #include "vorbis/include/vorbis/vorbisenc.h"
  #include "vorbis/include/vorbis/codec.h"
  #include "vorbis/include/vorbis/vorbisfile.h"
-
- #include "vorbis/lib/analysis.c"
- #include "vorbis/lib/bitrate.c"
- #include "vorbis/lib/block.c"
- #include "vorbis/lib/codebook.c"
- #include "vorbis/lib/envelope.c"
- #include "vorbis/lib/floor0.c"
- #include "vorbis/lib/floor1.c"
- #include "vorbis/lib/info.c"
- #include "vorbis/lib/lpc.c"
- #include "vorbis/lib/lsp.c"
- #include "vorbis/lib/mapping0.c"
- #include "vorbis/lib/mdct.c"
- #include "vorbis/lib/psy.c"
- #include "vorbis/lib/registry.c"
- #include "vorbis/lib/res0.c"
- #include "vorbis/lib/sharedbook.c"
- #include "vorbis/lib/smallft.c"
- #include "vorbis/lib/synthesis.c"
- #include "vorbis/lib/vorbisenc.c"
- #include "vorbis/lib/vorbisfile.c"
- #include "vorbis/lib/window.c"
-
- JUCE_END_NO_SANITIZE
- JUCE_END_IGNORE_DEPRECATION_WARNINGS
- JUCE_END_IGNORE_WARNINGS_MSVC
- JUCE_END_IGNORE_WARNINGS_GCC_LIKE
 #else
  #include <vorbis/vorbisenc.h>
  #include <vorbis/codec.h>
  #include <vorbis/vorbisfile.h>
 #endif
 }
-
-#undef max
-#undef min
 
 //==============================================================================
 static const char* const oggFormatName = "Ogg-Vorbis file";
@@ -185,21 +137,16 @@ public:
     }
 
     //==============================================================================
-    bool readSamples (int* const* destSamples, int numDestChannels, int startOffsetInDestBuffer,
-                      int64 startSampleInFile, int numSamples) override
+    bool readSampleData (ChannelsSlice& destChannels, int64 startSampleInFile) override
     {
         const auto getBufferedRange = [this] { return bufferedRange; };
 
-        const auto readFromReservoir = [this, &destSamples, &numDestChannels, &startOffsetInDestBuffer, &startSampleInFile] (const Range<int64> rangeToRead)
+        const auto readFromReservoir = [this, &destChannels] (const Range<int64> rangeToRead)
         {
-            const auto bufferIndices = rangeToRead - bufferedRange.getStart();
-            const auto writePos = (int64) startOffsetInDestBuffer + (rangeToRead.getStart() - startSampleInFile);
-
-            for (int i = jmin (numDestChannels, reservoir.getNumChannels()); --i >= 0;)
-                if (destSamples[i] != nullptr)
-                    memcpy (destSamples[i] + writePos,
-                            reservoir.getReadPointer (i) + bufferIndices.getStart(),
-                            (size_t) bufferIndices.getLength() * sizeof (float));
+            destChannels.writeSamplesFrom (ConstChannelsSlice { Span<const float* const> (reservoir.getArrayOfReadPointers(), (size_t) reservoir.getNumChannels()),
+                                                                reservoir.getNumSamples() }
+                .advanced (rangeToRead.getStart() - bufferedRange.getStart())
+                .withClampedLengthInFrames (rangeToRead.getLength()));
         };
 
         const auto fillReservoir = [this] (int64 requestedStart)
@@ -224,8 +171,22 @@ public:
 
                 jassert (samps <= numToRead);
 
-                for (int i = jmin ((int) numChannels, reservoir.getNumChannels()); --i >= 0;)
-                    memcpy (reservoir.getWritePointer (i, offset), dataIn[i], (size_t) samps * sizeof (float));
+                // Each link of a chained stream has its own channel count
+                const auto numChannelsInLink = std::invoke ([&]
+                {
+                    if (const auto* info = ov_info (&ovFile, bitStream))
+                        return info->channels;
+
+                    return 0;
+                });
+
+                for (int i = reservoir.getNumChannels(); --i >= 0;)
+                {
+                    if (i < numChannelsInLink)
+                        memcpy (reservoir.getWritePointer (i, offset), dataIn[i], (size_t) samps * sizeof (float));
+                    else
+                        reservoir.clear (i, offset, samps);
+                }
 
                 numToRead -= samps;
                 offset += samps;
@@ -235,16 +196,10 @@ public:
                 reservoir.clear (offset, numToRead);
         };
 
-        const auto remainingSamples = Reservoir::doBufferedRead (Range<int64> { startSampleInFile, startSampleInFile + numSamples },
-                                                                 getBufferedRange,
-                                                                 readFromReservoir,
-                                                                 fillReservoir);
-
-        if (! remainingSamples.isEmpty())
-            for (int i = numDestChannels; --i >= 0;)
-                if (destSamples[i] != nullptr)
-                    zeromem (destSamples[i] + startOffsetInDestBuffer + (remainingSamples.getStart() - startSampleInFile),
-                             (size_t) remainingSamples.getLength() * sizeof (int));
+        Reservoir::doBufferedRead (Range<int64> { startSampleInFile, startSampleInFile + destChannels.getNumFramesRemaining() },
+                                   getBufferedRange,
+                                   readFromReservoir,
+                                   fillReservoir);
 
         return true;
     }
@@ -379,25 +334,16 @@ public:
     }
 
     //==============================================================================
-    bool write (const int** samplesToWrite, int numSamples) override
+    bool writeSampleData (ConstChannelsSlice& source) override
     {
-        if (numSamples > 0)
-        {
-            const double gain = 1.0 / 0x80000000u;
-            float** const vorbisBuffer = vorbis_analysis_buffer (&vd, numSamples);
+        const auto numSamples = (int) source.getNumFramesRemaining();
 
-            for (int i = (int) numChannels; --i >= 0;)
-            {
-                if (auto* dst = vorbisBuffer[i])
-                {
-                    if (const int* src = samplesToWrite [i])
-                    {
-                        for (int j = 0; j < numSamples; ++j)
-                            dst[j] = (float) (src[j] * gain);
-                    }
-                }
-            }
-        }
+        // Passing zero samples to vorbis_analysis_wrote() would mark the end of the stream
+        if (numSamples <= 0)
+            return true;
+
+        float** const vorbisBuffer = vorbis_analysis_buffer (&vd, numSamples);
+        source.readSamplesInto ({ Span<float* const> (vorbisBuffer, (size_t) numChannels), numSamples });
 
         writeSamples (numSamples);
         return true;

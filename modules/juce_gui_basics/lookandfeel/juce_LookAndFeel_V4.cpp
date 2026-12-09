@@ -390,15 +390,10 @@ void LookAndFeel_V4::changeToggleButtonWidthToFitText (ToggleButton& button)
 }
 
 //==============================================================================
-AlertWindow* LookAndFeel_V4::createAlertWindow (const String& title, const String& message,
-                                                const String& button1, const String& button2, const String& button3,
-                                                MessageBoxIconType iconType,
-                                                int numButtons, Component* associatedComponent)
+std::unique_ptr<AlertWindow> LookAndFeel_V4::createAlertWindowForOptions (const MessageBoxOptions& opt)
 {
     auto boundsOffset = 50;
-
-    auto* aw = LookAndFeel_V2::createAlertWindow (title, message, button1, button2, button3,
-                                                  iconType, numButtons, associatedComponent);
+    auto aw = LookAndFeel_V2::createAlertWindowForOptions (opt);
 
     auto bounds = aw->getBounds();
     bounds = bounds.withSizeKeepingCentre (bounds.getWidth() + boundsOffset, bounds.getHeight() + boundsOffset);
@@ -1312,7 +1307,6 @@ void LookAndFeel_V4::drawCallOutBoxBackground (CallOutBox& box, Graphics& g,
     if (cachedImage.isNull())
     {
         cachedImage = { Image::ARGB, box.getWidth(), box.getHeight(), true, *g.getInternalContext().getPreferredImageTypeForTemporaryImages() };
-        cachedImage.setBackupEnabled (false);
 
         Graphics g2 (cachedImage);
 

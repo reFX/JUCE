@@ -198,21 +198,7 @@ public:
           allocatedData (std::move (other.allocatedData)),
           isClear (other.isClear)
     {
-        if (numChannels < (int) numElementsInArray (preallocatedChannelSpace))
-        {
-            channels = preallocatedChannelSpace;
-
-            for (int i = 0; i < numChannels; ++i)
-                preallocatedChannelSpace[i] = other.channels[i];
-        }
-        else
-        {
-            channels = other.channels;
-        }
-
-        other.numChannels = 0;
-        other.size = 0;
-        other.allocatedBytes = 0;
+        takeChannelsFrom (other);
     }
 
     /** Move assignment. */
@@ -224,21 +210,7 @@ public:
         allocatedData = std::move (other.allocatedData);
         isClear = other.isClear;
 
-        if (numChannels < (int) numElementsInArray (preallocatedChannelSpace))
-        {
-            channels = preallocatedChannelSpace;
-
-            for (int i = 0; i < numChannels; ++i)
-                preallocatedChannelSpace[i] = other.channels[i];
-        }
-        else
-        {
-            channels = other.channels;
-        }
-
-        other.numChannels = 0;
-        other.size = 0;
-        other.allocatedBytes = 0;
+        takeChannelsFrom (other);
         return *this;
     }
 
@@ -335,12 +307,18 @@ public:
 
     /** Returns an array of pointers to the channels in the buffer.
 
+        The array always contains getNumChannels() valid pointers followed by a
+        terminating nullptr.
+
         Don't modify any of the pointers that are returned, and bear in mind that
         these will become invalid if the buffer is resized.
     */
     const Type* const* getArrayOfReadPointers() const noexcept            { return channels; }
 
     /** Returns an array of pointers to the channels in the buffer.
+
+        The array always contains getNumChannels() valid pointers followed by a
+        terminating nullptr.
 
         Don't modify any of the pointers that are returned, and bear in mind that
         these will become invalid if the buffer is resized.
@@ -389,10 +367,9 @@ public:
 
         if (newNumSamples != size || newNumChannels != numChannels)
         {
-            auto allocatedSamplesPerChannel = ((size_t) newNumSamples + 3) & ~3u;
-            auto channelListSize = ((static_cast<size_t> (1 + newNumChannels) * sizeof (Type*)) + 15) & ~15u;
-            auto newTotalBytes = ((size_t) newNumChannels * (size_t) allocatedSamplesPerChannel * sizeof (Type))
-                                    + channelListSize + 32;
+            auto allocatedSamplesPerChannel = ((size_t) newNumSamples + 3) & ~(size_t) 3;
+            auto channelListSize = ((((size_t) newNumChannels + 1) * sizeof (Type*)) + 15) & ~(size_t) 15;
+            auto newTotalBytes = getTotalBytes (newNumChannels, allocatedSamplesPerChannel, channelListSize);
 
             if (keepExistingContent)
             {
@@ -438,8 +415,16 @@ public:
                 }
                 else
                 {
-                    allocatedBytes = newTotalBytes;
+                    // The existing data is freed before the new data is allocated, so the buffer
+                    // must be empty in case the allocation fails
+                    channels = static_cast<Type**> (preallocatedChannelSpace);
+                    channels[0] = nullptr;
+                    numChannels = 0;
+                    size = 0;
+                    allocatedBytes = 0;
+
                     allocatedData.allocate (newTotalBytes, clearExtraSpace || isClear);
+                    allocatedBytes = newTotalBytes;
                     channels = unalignedPointerCast<Type**> (allocatedData.get());
                 }
 
@@ -1167,6 +1152,28 @@ public:
 
 private:
     //==============================================================================
+    static size_t getTotalBytes (int numChans, size_t numSamplesPerChannel, size_t channelListSize)
+    {
+        constexpr auto maxNumBytes = std::numeric_limits<size_t>::max();
+        constexpr size_t numExtraBytes = 32;
+
+        if (numChans < 0)
+            detail::failToAllocate();
+
+        // GCC 7 warns about a sign conversion if this cast is written inside the comparisons below
+        const auto numChannelsToAllocate = (size_t) numChans;
+
+        if (maxNumBytes / (2 * sizeof (Type*)) <= numChannelsToAllocate)
+            detail::failToAllocate();
+
+        const auto maxNumSampleBytes = maxNumBytes - channelListSize - numExtraBytes;
+
+        if (numChannelsToAllocate != 0 && (maxNumSampleBytes / sizeof (Type)) / numChannelsToAllocate < numSamplesPerChannel)
+            detail::failToAllocate();
+
+        return numChannelsToAllocate * numSamplesPerChannel * sizeof (Type) + channelListSize + numExtraBytes;
+    }
+
     void allocateData()
     {
        #if (! JUCE_GCC || (__GNUC__ * 100 + __GNUC_MINOR__) >= 409)
@@ -1175,14 +1182,14 @@ private:
        #endif
         jassert (size >= 0);
 
-        auto channelListSize = (size_t) (numChannels + 1) * sizeof (Type*);
+        auto channelListSize = ((size_t) numChannels + 1) * sizeof (Type*);
         auto requiredSampleAlignment = std::alignment_of_v<Type>;
         size_t alignmentOverflow = channelListSize % requiredSampleAlignment;
 
         if (alignmentOverflow != 0)
             channelListSize += requiredSampleAlignment - alignmentOverflow;
 
-        allocatedBytes = (size_t) numChannels * (size_t) size * sizeof (Type) + channelListSize + 32;
+        allocatedBytes = getTotalBytes (numChannels, (size_t) size, channelListSize);
         allocatedData.malloc (allocatedBytes);
 
         if (allocatedData.get() == nullptr)
@@ -1190,6 +1197,10 @@ private:
             // Allocation failure!
             jassertfalse;
             allocatedBytes = 0;
+            numChannels = 0;
+            size = 0;
+            channels = preallocatedChannelSpace;
+            channels[0] = nullptr;
             return;
         }
 
@@ -1232,6 +1243,30 @@ private:
         isClear = false;
     }
 
+    /*  Takes ownership of the other buffer's channel list, leaving the other buffer
+        as a valid empty buffer.
+    */
+    void takeChannelsFrom (AudioBuffer& other) noexcept
+    {
+        if (other.channels == other.preallocatedChannelSpace)
+        {
+            channels = preallocatedChannelSpace;
+
+            for (int i = 0; i <= other.numChannels; ++i)
+                preallocatedChannelSpace[i] = other.channels[i];
+        }
+        else
+        {
+            channels = other.channels;
+        }
+
+        other.numChannels = 0;
+        other.size = 0;
+        other.allocatedBytes = 0;
+        other.channels = other.preallocatedChannelSpace;
+        other.channels[0] = nullptr;
+    }
+
     /*  On iOS/arm7 the alignment of `double` is greater than the alignment of
         `std::max_align_t`, so we can't trust max_align_t. Instead, we query
         lots of primitive types and use the maximum alignment of all of them.
@@ -1265,7 +1300,7 @@ private:
     size_t allocatedBytes = 0;
     Type** channels = nullptr;
     HeapBlock<char, true> allocatedData;
-    Type* preallocatedChannelSpace[32];
+    Type* preallocatedChannelSpace[32] = {};
     bool isClear = false;
     static constexpr size_t maxAlignment = getMaxAlignment();
 
