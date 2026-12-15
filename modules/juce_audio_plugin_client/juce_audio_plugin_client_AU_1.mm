@@ -1710,6 +1710,7 @@ public:
     {
     public:
         EditorCompHolder (AudioProcessorEditor* const editor)
+            : safeEditor (editor)
         {
             addAndMakeVisible (editor);
 
@@ -1726,13 +1727,21 @@ public:
 
         ~EditorCompHolder() override
         {
-            deleteAllChildren(); // note that we can't use a std::unique_ptr because the editor may
-                                 // have been transferred to another parent which takes over ownership.
+            // Note that we can't hold the editor in a std::unique_ptr because it may have been
+            // transferred to another parent which takes over ownership. The editor is the only
+            // child attached by this class, so that's the only component we can safely delete here.
+            std::unique_ptr<AudioProcessorEditor> editorToDelete (getEditorComp());
+        }
+
+        AudioProcessorEditor* getEditorComp() const noexcept
+        {
+            auto* editor = safeEditor.getComponent();
+            return editor != nullptr && editor->getParentComponent() == this ? editor : nullptr;
         }
 
         Rectangle<int> getSizeToContainChild()
         {
-            if (auto* editor = getChildComponent (0))
+            if (auto* editor = getEditorComp())
                 return getLocalArea (editor, editor->getLocalBounds());
 
             return {};
@@ -1771,7 +1780,7 @@ public:
         {
             resizeHostWindow();
 
-            if (auto* editor = getChildComponent (0))
+            if (auto* editor = getEditorComp())
                 editor->repaint();
         }
 
@@ -1844,6 +1853,7 @@ public:
 
     private:
         ScopedJuceInitialiser_GUI scopedInitialiser;
+        Component::SafePointer<AudioProcessorEditor> safeEditor;
         Rectangle<int> lastBounds;
 
         JUCE_DECLARE_NON_COPYABLE (EditorCompHolder)
@@ -1912,11 +1922,11 @@ public:
 
             if (editorComp != nullptr)
             {
-                if (editorComp->getChildComponent (0) != nullptr
-                     && activePlugins.contains (getAU (self))) // plugin may have been deleted before the UI
+                if (auto* editor = editorComp->getEditorComp();
+                    editor != nullptr && activePlugins.contains (getAU (self))) // plugin may have been deleted before the UI
                 {
                     AudioProcessor* const filter = getIvar<AudioProcessor*> (self, "filter");
-                    filter->editorBeingDeleted ((AudioProcessorEditor*) editorComp->getChildComponent (0));
+                    filter->editorBeingDeleted (editor);
                 }
 
                 editorComp = nullptr;
